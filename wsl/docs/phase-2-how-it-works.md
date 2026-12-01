@@ -47,18 +47,27 @@ Things worth knowing:
 
 ## 2. The Online registry tab
 
-1. **Scan registries** reads all sources in one background job. If one vendor is unreachable, the others still finish,
-   and the error appears in the log.
+1. **Scan** reads all sources in one background job. Hovering over the button lists every registry URL it reads and
+   explains what will happen. If one vendor is
+   unreachable, the others still finish, the error appears in the log, and that vendor's previously known URLs are kept.
+   The results are saved to the **cache file** shown on screen (`%APPDATA%\WSL2ImageManager\registry-cache.json`) and
+   **loaded automatically at the next start**, so a scan is only needed about once a month. The toolbar shows when the
+   data was scanned, in orange once it is older than 30 days. **On the very first start (no cache file) the scan starts
+   by itself.**
 2. The list shows, for every image:
-   - **Download URL**: the exact address that will be requested.
+   - **Download URL**: the exact address that will be requested, styled as a link.
    - **Checksum source**: where the SHA256 comes from.
    - **Distro, Version, Build, Arch**, and **Size**.
    - **CPU fit** (see section 4).
    - **Offline**: whether you already have the file.
-3. **Filter by URL** narrows the list on every keystroke (case-insensitive, plain text). **Esc** or **Clear** resets
-   it. Rows hidden by the filter are deselected, so you never download something you cannot see.
-4. **Download selected** fetches each file to `<file>.part`, verifies the SHA256, then renames it. Already-downloaded
-   files are skipped. **Cancel** stops cleanly and deletes the partial file.
+3. **Version buttons** (`26.10`, `26.04`, ... `10.3`, `9.9`, `8.10`, each with its number of images) show only that
+   release. AlmaLinux and Rocky share a button when both publish the same version (e.g. `9.9`). **Other** collects
+   images whose name has no `major.minor` version (Fedora, Debian, AlmaLinux Kitten); **All** or a second click on the
+   active button shows everything.
+4. **A single click on a URL** downloads that image: to `<file>.part` first, then the SHA256 is verified and the file
+   renamed. Clicks on other columns only select the row. Already-downloaded files (green rows) are skipped; for a build
+   that will not run on this PC (grey rows) you are asked first. **Cancel** stops cleanly and deletes the partial file.
+   One job runs at a time.
 5. Right-click (or **Ctrl+C**) copies URLs. Click any column header to sort; click again to reverse.
 
 The log shows every request: `GET` for listings and downloads, `HEAD` for size checks (no download), and

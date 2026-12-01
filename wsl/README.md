@@ -28,7 +28,7 @@ Three steps, three tabs:
 
 | Tab | What you do there |
 |---|---|
-| **Online registry** | Click **Scan registries**, filter by typing part of a URL, select images, click **Download selected**. |
+| **Online registry** | The list of images loads automatically (first start: it scans by itself). Pick a version button, then **click a URL** to download that image. |
 | **Offline images** | Pick a downloaded image, click **Create OS...**, type a project name, and a terminal opens in the new Linux system. |
 | **WSL distributions** | See every WSL system on the PC, when it was last used and how much disk it takes. Open a shell or unregister (delete) it. |
 
@@ -48,6 +48,8 @@ You need **Windows 11** (current updates) with **WSL installed** and **PowerShel
 | Downloaded images | `%USERPROFILE%\WSL-Images\<Distro>\` |
 | Created projects | `C:\wsl\<project>-<yyyyMMddHH>\` (changeable on the Offline images tab) |
 | Your settings | `%APPDATA%\WSL2ImageManager\settings.json` |
+| Compiled helper (speeds up start, rebuilt automatically) | `%LOCALAPPDATA%\WSL2ImageManager\WslGuiHelpers-<hash>.dll` |
+| Last scan results (loaded at startup) | `%APPDATA%\WSL2ImageManager\registry-cache.json` |
 
 ## Three promises
 

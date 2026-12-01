@@ -14,7 +14,7 @@ organised into `#region` blocks, top to bottom:
 | Region / block | Responsibility |
 |---|---|
 | Header + `param()` | Comment-based help; `-ImageRoot`, `-InstallRoot` |
-| Startup | `#Requires -Version 7.7`, settings load, `Add-Type` (WinForms + two C# helpers), DPI mode, `WSL_UTF8` |
+| Startup | `#Requires -Version 7.7`, settings load, WinForms, DPI mode, splash, cached C# helper DLL, `WSL_UTF8` |
 | Shared state | `$Shared` (synchronized hashtable), `$LogQueue` (concurrent queue), `$script:Task`, `$script:OnlineItems`, `$script:ActionButtons` |
 | Background scripts | `$DirectorySources` table, `$ScanAlmaScript`, `$ScanFedoraScript`, `$ScanDebianScript`, `$ScanDirectoryScript`, `$ScanAllScript`, `$DownloadScript`, `$ImportScript`, `$UnregisterScript` |
 | Helpers | formatting, logging, `Test-ProjectName`, `Get-WslDistributions`, `Open-DistroTerminal`, `Get-OfflineImages`, `ConvertFrom-ImageFileName`, `Get-NaturalSortKey` |
@@ -64,14 +64,14 @@ sequenceDiagram
     User->>S: pwsh -File wsl.ps1 (shortcut adds -WindowStyle Hidden)
     S->>S: #Requires -Version 7.7 (refuses older PowerShell)
     S->>S: read %APPDATA%\WSL2ImageManager\settings.json<br/>(InstallRoot unless -InstallRoot was passed)
-    S->>S: Add-Type WinForms, WslGuiNative, WslGuiListSorter
-    S->>OS: SetHighDpiMode(PerMonitorV2)
-    S->>S: $Scale = DpiX / 96
-    S->>S: $env:WSL_UTF8 = '1'
-    S->>S: build state, scripts, helpers, $Cpu = Get-CpuLevel
+    S->>S: Add-Type WinForms
+    S->>OS: SetHighDpiMode(PerMonitorV2), $Scale = DpiX / 96
+    S->>User: splash window "WSL2 Image Manager - starting..."
+    S->>S: load WslGuiHelpers-<hash>.dll from %LOCALAPPDATA%<br/>(compiled once if missing)
+    S->>S: $env:WSL_UTF8 = '1', build state, scripts, $Cpu = Get-CpuLevel
     S->>S: build form (maximized), tabs, timer
-    S->>User: ShowDialog()
-    Note over S: Shown event: splitter, log header,<br/>Update-OfflineList, Update-WslList, timer.Start()
+    S->>User: Application.Run(form)
+    Note over S: Shown event: splitter, log header, Update-OfflineList,<br/>Update-WslList, registry cache, close splash, timer.Start()
 ```
 
 Details that matter:
@@ -82,11 +82,22 @@ Details that matter:
   (both ship with Windows 11), no `-UseBasicParsing`.
 - **Settings precedence.** Explicit `-InstallRoot` beats `settings.json`, which beats the default `C:\wsl`. The settings
   file is read with `ConvertFrom-Json -AsHashtable`. An empty or corrupt file falls back to `@{}`.
-- **`Add-Type` guards.** Both C# types are compiled only if `'TypeName' -as [type]` is null, so dot-sourcing or
-  re-running in the same session does not fail with "type already exists".
-- **`WslGuiListSorter` references.** In .NET (Core), `ListViewItem` and the non-generic `IComparer` live in several
-  assemblies. `-ReferencedAssemblies System.Windows.Forms, System.Windows.Forms.Primitives,
-  System.ComponentModel.Primitives, System.Collections.NonGeneric` is the set that compiles.
+- **Splash.** A small borderless window appears about 0.2 s after PowerShell has loaded (about 1 s after the
+  double-click), as proof that the shortcut was clicked. `Set-SplashStatus` updates its text at each stage; the
+  `Shown` handler closes it once the main window is filled. The main window is started with
+  `[Windows.Forms.Application]::Run($form)`, not `ShowDialog()`: `ShowDialog` makes the active window (the splash)
+  the owner, and closing the splash would then close the main window as well.
+- **Cached C# helpers.** `WslGuiNative` (allocated file size, `NaturalKey`) and `WslGuiListSorter` live in one
+  source (`$HelperSource`). It is compiled once with `Add-Type -OutputAssembly` to
+  `%LOCALAPPDATA%\WSL2ImageManager\WslGuiHelpers-<hash>.dll` and afterwards only loaded with `Add-Type -Path`
+  (~5 ms instead of ~0.8 s). The hash covers the source and the .NET version, so any change compiles a fresh copy and
+  old copies are deleted. Loading is skipped if the types already exist in the session.
+- **Helper references.** In .NET (Core), `ListViewItem` and the non-generic `IComparer` live in several assemblies:
+  `-ReferencedAssemblies System.Windows.Forms, System.Windows.Forms.Primitives, System.ComponentModel.Primitives,
+  System.Collections.NonGeneric, System.Text.RegularExpressions` is the set that compiles.
+- **Startup time** (typical, cached DLL): PowerShell itself ~0.8 s, splash at ~1.0 s, main window ready at ~2.1 s.
+- **Instant tooltips.** The standard Windows tooltip adds ~0.5 s hover time even with `InitialDelay = 0`, so
+  `Set-InstantTip` shows the tip itself on `MouseEnter` (`ToolTip.Show`) and hides it on `MouseLeave` / `MouseDown`.
 - **`WSL_UTF8=1`.** Without it `wsl.exe` writes UTF-16LE, which shows up as text with NUL characters. The variable
   is process-wide, so background runspaces and child processes inherit it. With it set, `wsl.exe` output is plain
   UTF-8 and also writes its error messages to standard output, so native calls never raise PowerShell errors even
@@ -244,9 +255,57 @@ Built with `[scriptblock]::Create()` from a here-string that **inlines the text*
 source runs in its own `try/catch`, so one unreachable vendor logs `ERROR scanning <label>` and the rest continue.
 `$DirectorySources` is passed in as the `DirSources` parameter, because the runspace cannot see UI variables.
 
-On completion (UI side): enrich items, sort by
-`Distro`, `Get-NaturalSortKey Version` descending, `Get-NaturalSortKey Build` descending, then `Arch`, log a count
-per distro, and call `Update-OnlineList`.
+On completion (UI side): log a count per distro; add back the cached items of any distro that returned nothing
+(a failed vendor keeps its last known URLs); then `Set-OnlineItems` and `Save-RegistryCache`. A scan that returns no
+items at all (offline) leaves the cache untouched.
+
+### Registry cache
+
+| Item | Detail |
+|---|---|
+| File | `%APPDATA%\WSL2ImageManager\registry-cache.json` = `{ ScannedAt: <ISO 8601>, Items: [ item contract ] }` |
+| Stored fields | only the scanner's own: `Distro, FileName, Url, Size, Sha256, ChecksumUrl, ChecksumSource` |
+| Load | `Import-RegistryCache` in the `Shown` handler, so URLs are offered immediately; returns `$false` when the file is missing or unreadable, and then `Start-RegistryScan` runs at once |
+| On screen | the full path is shown in the toolbar (`$lblCacheFile`) and in the **Scan** button's tooltip |
+| Age | `Update-CacheLabel` shows "Registry data from ..."; at `$CacheMaxAgeDays` (30) or more it turns orange and asks for a scan |
+
+`Set-OnlineItems` is the single entry point for both a fresh scan and the cache: it adds `Version`, `Build`, `Arch`
+(file-name parser) and `MajorVersion`, sorts by `Distro`, `Get-NaturalSortKey Version` descending,
+`Get-NaturalSortKey Build` descending, `Arch`, then rebuilds the version buttons and the list.
+
+### Version buttons
+
+`MajorVersion` comes from the **URL** via `$MajorVersionPattern`:
+
+```text
+(?<=-)(?<major>\d{1,2}\.\d{1,2})(?=[_-]|\.\d+-)
+```
+
+The first `N.N` directly after a hyphen, followed by `_`, `-` or a `.N-` point release:
+
+| URL ends with | MajorVersion |
+|---|---|
+| `AlmaLinux-8.10_x64_20260311.0.wsl` | `8.10` |
+| `Rocky-9-WSL-Base-9.9-20261112.0.x86_64.wsl` | `9.9` (the build `20261112.0` has 8 digits, so it is not taken) |
+| `ubuntu-24.04.5-wsl-amd64.wsl` | `24.04` |
+| `ubuntu-26.10-wsl-amd64.wsl` | `26.10` |
+| `Fedora-WSL-Base-45-1.4.x86_64.wsl` | none (`1.4` is followed by `.x86_64`) |
+| `Debian_WSL_AMD64_v1.26.0.0.wsl`, `AlmaLinux-Kitten-10_x64_...` | none |
+
+`Update-VersionButtons` fills the `$tbVersions` toolbar: **All (n)**, one button per `MajorVersion` sorted naturally
+descending with its count, and **Other (n)** for items without one. `$script:VersionFilter` holds the active key
+(`''` = all, `'(other)'`); clicking the active button again resets it. `Set-VersionButtonStyle` paints the active
+button SteelBlue. `Update-OnlineList` applies the version filter. The buttons are not action buttons, so they stay
+usable while a job runs.
+
+### Click-to-download
+
+The URL column is drawn as a link: `UseItemStyleForSubItems = $false`, every cell gets the row's colour and weight,
+then cell 0 gets `$LinkFont` / `$BoldLinkFont` (underlined) and link blue, unless the row is green (offline) or grey
+(incompatible). `MouseMove` switches the cursor to a hand over cell 0. `MouseClick` (left button only) runs
+`HitTest`; only a hit on cell 0 (`Test-OnUrlCell`) calls `Start-ImageDownload`, which asks for confirmation when
+`CpuFit` is neither Recommended nor Compatible and then starts `$DownloadScript` for that single item.
+`MultiSelect` is off.
 
 ## 6. File-name parser
 
@@ -410,9 +469,8 @@ closes, because the hour may have rolled over.
   dates). A cell with a tag sorts after one without. Otherwise compare the text with `StrCmpLogicalW` (Explorer-style
   natural order). Ties fall back to column 0.
 - `Complete-ListUpdate` re-applies an existing sorter after a refresh, then `EndUpdate()`.
-- `Update-OnlineList` remembers selected URLs, filters with
-  `Url.IndexOf(keyword, OrdinalIgnoreCase)` (no wildcard or regex semantics), re-selects remembered rows that are still
-  visible, and updates the "showing X of Y" label.
+- `Update-OnlineList` remembers the selected URL, applies the version filter, re-selects the remembered row if it is
+  still visible, and updates the "N images" / "showing X of Y" label (`$lblCount`).
 
 ## 13. Terminal launch
 
@@ -450,8 +508,8 @@ A cmd/PowerShell hybrid:
 
 | Goal | Where | Steps |
 |---|---|---|
-| New vendor with plain web folders | `$DirectorySources` | add a row (Root, VersionDir, SubPaths, FilePattern, Exclude, ChecksumFile); add a parser pattern; add a toolbar label is automatic |
-| New vendor with a JSON index | new `$Scan<Vendor>Script` | emit the item contract (section 5); add a `try/catch` line to `$ScanAllScript`; add a parser pattern; add a toolbar label |
+| New vendor with plain web folders | `$DirectorySources` | add a row (Root, VersionDir, SubPaths, FilePattern, Exclude, ChecksumFile); add a parser pattern; its line in the **Scan** tooltip (`$registryLines`) is generated from the table |
+| New vendor with a JSON index | new `$Scan<Vendor>Script` | emit the item contract (section 5); add a `try/catch` line to `$ScanAllScript`; add a parser pattern; add its URL to `$registryLines` (Scan tooltip) |
 | New checksum format | `$DownloadScript` step 5 | add another `-match` branch |
 | Different CPU requirement | `Get-ImageRequirement` | add a rule for the distro/version |
 | New column | `New-ListView` call + matching `Update-*List` | keep the `SubItems[n].Tag` indices in sync for typed sorting |
@@ -467,7 +525,7 @@ Rules of thumb:
 - **Parse check:** `[System.Management.Automation.Language.Parser]::ParseFile()` must return 0 errors.
 - **Unit-style:** extract a function or scriptblock from the AST (`$ast.Find(...)`) and run it in isolation, e.g. a
   scan script in a fresh `[powershell]` with a fake `$Shared` and `$Log`.
-- **GUI harness:** copy the script to a temp folder, replacing `[void]$form.ShowDialog()` with `Opacity = 0`, a timer
+- **GUI harness:** copy the script to a temp folder, replacing `[Windows.Forms.Application]::Run($form)` with `Opacity = 0`, a timer
   that clicks buttons (`PerformClick`), types into text boxes, captures `DrawToBitmap` screenshots, and writes results
   to a file. `Show-Message` can be redefined to log instead of opening a modal box.
 - **Isolation:** point `$env:APPDATA` at a temp folder for settings tests; import throwaway distros into a temp folder

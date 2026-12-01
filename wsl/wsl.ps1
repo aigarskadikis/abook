@@ -12,7 +12,9 @@
             Fedora       fedoraproject.org/releases.json (downloads are served by Fedora's mirror network)
             Debian       Microsoft's WSL catalog (DistributionInfo.json) lists the salsa.debian.org build artifact + SHA256
         - Shows the exact download URL and checksum source of every image; logs every request.
-        - Download selected images for offline use (SHA256 verified when the vendor publishes one).
+        - Results are cached (%APPDATA%\WSL2ImageManager\registry-cache.json) and loaded at startup; the first start
+          without a cache scans automatically. Version buttons filter the list by release (26.04, 10.3, 9.9, ...).
+        - A single click on a URL downloads that image for offline use (SHA256 verified when the vendor publishes one).
     Offline images tab
         - Images live in %USERPROFILE%\WSL-Images\<Distro>\
         - Create a new WSL2 distribution from an offline image. You are prompted for a project
@@ -44,6 +46,9 @@ param(
 # Persisted settings (currently: the Projects folder). An explicit -InstallRoot wins over the saved value.
 $DefaultInstallRoot = 'C:\wsl'
 $SettingsPath = Join-Path $env:APPDATA 'WSL2ImageManager\settings.json'
+# Results of the last registry scan, loaded at startup so scanning is only needed about once a month.
+$RegistryCachePath = Join-Path $env:APPDATA 'WSL2ImageManager\registry-cache.json'
+$CacheMaxAgeDays   = 30
 $Settings = @{}
 if (Test-Path -LiteralPath $SettingsPath) {
     try { $Settings = Get-Content -LiteralPath $SettingsPath -Raw | ConvertFrom-Json -AsHashtable } catch { $Settings = @{} }
@@ -53,11 +58,44 @@ if (-not $PSBoundParameters.ContainsKey('InstallRoot') -and $Settings['InstallRo
 
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 
-# Real space a file occupies on disk (smaller than its length for sparse / NTFS-compressed files).
-if (-not ('WslGuiNative' -as [type])) {
-    Add-Type -TypeDefinition @'
+# Crisp rendering on scaled displays (125%, 150%, ...): pwsh.exe is not DPI-aware by default, so Windows
+# would bitmap-stretch the window (blurry). Must run before the first window (the splash) is created.
+[void][Windows.Forms.Application]::SetHighDpiMode([Windows.Forms.HighDpiMode]::PerMonitorV2)
+[Windows.Forms.Application]::EnableVisualStyles()
+
+# Fonts (in points) scale automatically; fixed pixel sizes below are designed at 96 DPI and scaled with these.
+$Scale = & { $g = [Drawing.Graphics]::FromHwnd([IntPtr]::Zero); try { $g.DpiX / 96 } finally { $g.Dispose() } }
+function Px([double]$n) { [int][Math]::Round($n * $Scale) }
+function Sz([double]$w, [double]$h) { [Drawing.Size]::new((Px $w), (Px $h)) }
+function Pt([double]$x, [double]$y) { [Drawing.Point]::new((Px $x), (Px $y)) }
+function Pad([double]$l, [double]$t, [double]$r, [double]$b) { [Windows.Forms.Padding]::new((Px $l), (Px $t), (Px $r), (Px $b)) }
+
+# --- splash: immediate proof that the shortcut was clicked; closed when the main window is ready ---
+$Splash = [Windows.Forms.Form]@{
+    FormBorderStyle = 'None'; StartPosition = 'CenterScreen'; TopMost = $true; ShowInTaskbar = $false
+    Size = (Sz 380 96); BackColor = [Drawing.Color]::SteelBlue; Padding = (Pad 1 1 1 1); AutoScaleMode = 'None'
+}
+$splashPanel  = [Windows.Forms.Panel]@{ Dock = 'Fill'; BackColor = [Drawing.Color]::White; Padding = (Pad 16 12 16 12) }
+$SplashStatus = [Windows.Forms.Label]@{ Dock = 'Top'; Height = (Px 28); Text = 'Starting...'; ForeColor = [Drawing.Color]::DimGray
+                                        Font = [Drawing.Font]::new('Segoe UI', 9) }
+$splashTitle  = [Windows.Forms.Label]@{ Dock = 'Top'; Height = (Px 36); Text = 'WSL2 Image Manager'
+                                        Font = [Drawing.Font]::new('Segoe UI', 13, [Drawing.FontStyle]::Bold) }
+$splashPanel.Controls.AddRange(@($SplashStatus, $splashTitle))       # docked Top: last added ends up on top
+$Splash.Controls.Add($splashPanel)
+$Splash.Show(); $Splash.Refresh()
+function Set-SplashStatus([string]$Text) { if (-not $Splash.IsDisposed) { $SplashStatus.Text = $Text; $Splash.Refresh() } }
+
+# --- C# helpers, compiled once and cached as a DLL (compiling costs ~0.8 s, loading the DLL a few ms) ---
+#   WslGuiNative.GetAllocatedSize - real space a file occupies on disk (smaller for sparse / compressed files)
+#   WslGuiNative.NaturalKey       - "9.9" -> "00000009.00000009", so text sorting orders numbers naturally
+#   WslGuiListSorter              - ListView column sorter: SubItem.Tag when set (bytes, dates), else Explorer order
+$HelperSource = @'
 using System;
+using System.Collections;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
+using System.Windows.Forms;
+
 public static class WslGuiNative
 {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -70,18 +108,13 @@ public static class WslGuiNative
         if (low == 0xFFFFFFFF && Marshal.GetLastWin32Error() != 0) return -1;
         return ((long)high << 32) | low;
     }
-}
-'@
-}
 
-# Column sorter for the ListViews. A cell's sort key is its SubItem.Tag when set (sizes as bytes,
-# dates as DateTime), otherwise its text compared "naturally" like Explorer (9.9 < 10.3, file2 < file10).
-if (-not ('WslGuiListSorter' -as [type])) {
-    Add-Type -ReferencedAssemblies System.Windows.Forms, System.Windows.Forms.Primitives, System.ComponentModel.Primitives, System.Collections.NonGeneric -TypeDefinition @'
-using System;
-using System.Collections;
-using System.Runtime.InteropServices;
-using System.Windows.Forms;
+    private static readonly Regex Digits = new Regex(@"\d+", RegexOptions.Compiled);
+    public static string NaturalKey(string text)
+    {
+        return text == null ? "" : Digits.Replace(text, m => m.Value.PadLeft(8, '0'));
+    }
+}
 
 public class WslGuiListSorter : IComparer
 {
@@ -111,19 +144,22 @@ public class WslGuiListSorter : IComparer
     }
 }
 '@
+if (-not ('WslGuiListSorter' -as [type])) {
+    # the file name carries a hash of the source and runtime, so any change compiles a fresh copy
+    $helperHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
+                      [Text.Encoding]::UTF8.GetBytes($HelperSource + [Environment]::Version))).Substring(0, 16)
+    $helperDir  = Join-Path $env:LOCALAPPDATA 'WSL2ImageManager'
+    $helperDll  = Join-Path $helperDir "WslGuiHelpers-$helperHash.dll"
+    if (-not (Test-Path -LiteralPath $helperDll)) {
+        Set-SplashStatus 'Preparing components (first start only)...'
+        New-Item -ItemType Directory -Force -Path $helperDir | Out-Null
+        Get-ChildItem -LiteralPath $helperDir -Filter 'WslGuiHelpers-*.dll' | Remove-Item -Force -ErrorAction SilentlyContinue
+        Add-Type -TypeDefinition $HelperSource -OutputAssembly $helperDll -ReferencedAssemblies System.Windows.Forms,
+            System.Windows.Forms.Primitives, System.ComponentModel.Primitives, System.Collections.NonGeneric, System.Text.RegularExpressions
+    }
+    Add-Type -Path $helperDll
 }
-
-# Crisp rendering on scaled displays (125%, 150%, ...): pwsh.exe is not DPI-aware by default, so Windows
-# would bitmap-stretch the window (blurry). Must run before the first window is created.
-[void][Windows.Forms.Application]::SetHighDpiMode([Windows.Forms.HighDpiMode]::PerMonitorV2)
-[Windows.Forms.Application]::EnableVisualStyles()
-
-# Fonts (in points) scale automatically; fixed pixel sizes below are designed at 96 DPI and scaled with these.
-$Scale = & { $g = [Drawing.Graphics]::FromHwnd([IntPtr]::Zero); try { $g.DpiX / 96 } finally { $g.Dispose() } }
-function Px([double]$n) { [int][Math]::Round($n * $Scale) }
-function Sz([double]$w, [double]$h) { [Drawing.Size]::new((Px $w), (Px $h)) }
-function Pt([double]$x, [double]$y) { [Drawing.Point]::new((Px $x), (Px $y)) }
-function Pad([double]$l, [double]$t, [double]$r, [double]$b) { [Windows.Forms.Padding]::new((Px $l), (Px $t), (Px $r), (Px $b)) }
+Set-SplashStatus 'Building the window...'
 
 # Make wsl.exe print UTF-8 instead of UTF-16 (inherited by background runspaces and child processes).
 $env:WSL_UTF8 = '1'
@@ -132,7 +168,9 @@ $env:WSL_UTF8 = '1'
 $Shared   = [hashtable]::Synchronized(@{ Percent = -1; Status = ''; Cancel = $false })
 $LogQueue = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
 $script:Task          = $null     # currently running background operation
-$script:OnlineItems   = @()       # results of registry scans
+$script:OnlineItems   = @()       # results of registry scans (from the cache or a fresh scan)
+$script:CacheDate     = $null     # when the shown registry data was scanned
+$script:VersionFilter = ''        # '' = all versions, '(other)' = images without a major.minor version
 $script:ActionButtons = [System.Collections.Generic.List[object]]::new()
 #endregion
 
@@ -643,9 +681,17 @@ function ConvertFrom-ImageFileName([string]$FileName) {
     [pscustomobject]@{ Version = ''; Build = ''; Arch = 'unknown' }
 }
 
+# Release version ("major.minor") from an image URL, used for the version buttons:
+#   26.10 26.04 24.04 20.04 (Ubuntu), 10.3 9.9 8.10 (AlmaLinux, Rocky Linux).
+# It is the first "N.N" directly after a hyphen and followed by "_", "-" or a ".N-" point release, so build stamps
+# (20261112.0), Fedora's package number (1.4) and Debian's "v1.26" are not taken. Fedora, Debian and AlmaLinux
+# Kitten have no such version; they are listed under "Other".
+$MajorVersionPattern = '(?<=-)(?<major>\d{1,2}\.\d{1,2})(?=[_-]|\.\d+-)'
+function Get-MajorVersion([string]$Url) { if ($Url -match $MajorVersionPattern) { $Matches.major } }
+
 function Get-NaturalSortKey([string]$Text) {
-    # "9.9" -> "00000009.00000009" so that text sorting orders numbers naturally (9.9 < 10.3)
-    [regex]::Replace("$Text", '\d+', { param($m) $m.Value.PadLeft(8, '0') })
+    # "9.9" -> "00000009.00000009" so that text sorting orders numbers naturally (9.9 < 10.3); done in C# for speed
+    [WslGuiNative]::NaturalKey($Text)
 }
 #endregion
 
@@ -689,8 +735,11 @@ function Add-CpuFit([object[]]$Items) {
         $fit = if ($req.Family -ne $Cpu.Family) { 'Other CPU architecture' }
                elseif ($Cpu.Level -ge $req.Level) { 'Compatible' }
                else { "Needs x86-64-v$($req.Level)" }
-        $it | Add-Member -NotePropertyName CpuFit   -NotePropertyValue $fit       -Force
-        $it | Add-Member -NotePropertyName ReqLevel -NotePropertyValue $req.Level -Force
+        if ($it.PSObject.Properties['CpuFit']) { $it.CpuFit = $fit; $it.ReqLevel = $req.Level }      # fast path
+        else {
+            $it | Add-Member -NotePropertyName CpuFit   -NotePropertyValue $fit       -Force
+            $it | Add-Member -NotePropertyName ReqLevel -NotePropertyValue $req.Level -Force
+        }
     }
     foreach ($g in @($Items | Where-Object CpuFit -eq 'Compatible') | Group-Object Distro, Version, Build) {
         ($g.Group | Sort-Object ReqLevel -Descending | Select-Object -First 1).CpuFit = 'Recommended'
@@ -757,38 +806,169 @@ function Set-Busy([bool]$Busy) {
 #endregion
 
 #region ---------- List refreshers ---------------------------------------------------------------
+#region ---------- Registry cache and version buttons ----------------------------------------------
+function Set-OnlineItems([object[]]$Items) {
+    # Builds full records from raw scanner/cache records (parsed fields and sort keys computed once),
+    # sorts them, and refreshes buttons and list.
+    $records = foreach ($it in $Items) {
+        $info = ConvertFrom-ImageFileName $it.FileName
+        [pscustomobject]@{
+            Distro = $it.Distro; FileName = $it.FileName; Url = $it.Url; Size = [long]$it.Size
+            Sha256 = $it.Sha256; ChecksumUrl = $it.ChecksumUrl; ChecksumSource = $it.ChecksumSource
+            Version = $info.Version; Build = $info.Build; Arch = $info.Arch; MajorVersion = Get-MajorVersion $it.Url
+            VersionKey = [WslGuiNative]::NaturalKey($info.Version); BuildKey = [WslGuiNative]::NaturalKey($info.Build)
+            CpuFit = $null; ReqLevel = 0                                       # filled by Add-CpuFit
+        }
+    }
+    # default order: distro, newest version first, newest build first
+    $script:OnlineItems = @($records | Sort-Object Distro, @{ Expression = 'VersionKey'; Descending = $true },
+                                                         @{ Expression = 'BuildKey'; Descending = $true }, Arch)
+    Update-VersionButtons
+    Update-OnlineList
+}
+
+function Save-RegistryCache([object[]]$Items) {
+    # only the scanner's own fields are stored; everything else is derived again when loading
+    $data = [ordered]@{
+        ScannedAt = (Get-Date).ToString('o')
+        Items     = @($Items | Select-Object Distro, FileName, Url, Size, Sha256, ChecksumUrl, ChecksumSource)
+    }
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $RegistryCachePath) | Out-Null
+    $data | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $RegistryCachePath -Encoding utf8
+    $script:CacheDate = Get-Date
+    Write-Log "Registry cache saved: $RegistryCachePath ($($Items.Count) URLs)"
+}
+
+function Import-RegistryCache {
+    # Returns $true when cached URLs were loaded.
+    if (-not (Test-Path -LiteralPath $RegistryCachePath)) { Write-Log "No registry cache yet ($RegistryCachePath)."; return $false }
+    try { $data = Get-Content -LiteralPath $RegistryCachePath -Raw | ConvertFrom-Json }
+    catch { Write-Log "Registry cache unreadable, ignored: $($_.Exception.Message)"; return $false }
+    $script:CacheDate = [datetime]$data.ScannedAt
+    Set-OnlineItems @($data.Items)
+    Write-Log "Loaded $(@($data.Items).Count) image URLs from the registry cache (scanned $(Format-LastUsed $script:CacheDate))."
+    $true
+}
+
+function Update-CacheLabel {
+    if (-not $script:CacheDate) {
+        $lblCache.Text = 'Registry cache: empty - scanning...'; $lblCache.ForeColor = [Drawing.Color]::Firebrick; return
+    }
+    $old = ((Get-Date) - $script:CacheDate).TotalDays -ge $CacheMaxAgeDays
+    $lblCache.Text = "Registry data from $(Format-LastUsed $script:CacheDate)" + ($old ? " - older than $CacheMaxAgeDays days, please scan" : '')
+    $lblCache.ForeColor = $old ? [Drawing.Color]::DarkOrange : [Drawing.SystemColors]::ControlText
+}
+
+function Update-VersionButtons {
+    # One button per release version found in the URLs (AlmaLinux and Rocky share e.g. 9.9), plus All and Other.
+    $tbVersions.SuspendLayout()
+    foreach ($c in @($tbVersions.Controls)) { $c.Dispose() }
+    $tbVersions.Controls.Add((New-ToolbarLabel 'Versions:'))
+    $groups = @($script:OnlineItems | Where-Object MajorVersion | Group-Object MajorVersion |
+                Sort-Object { [WslGuiNative]::NaturalKey($_.Name) } -Descending)
+    $other  = @($script:OnlineItems | Where-Object { -not $_.MajorVersion }).Count
+    $defs   = @(@{ Key = ''; Text = "All ($(@($script:OnlineItems).Count))" }) +
+              @($groups | ForEach-Object { @{ Key = $_.Name; Text = "$($_.Name) ($($_.Count))" } })
+    if ($other) { $defs += @{ Key = '(other)'; Text = "Other ($other)" } }
+    if ($script:VersionFilter -notin $defs.Key) { $script:VersionFilter = '' }
+    foreach ($d in $defs) {
+        $b = [Windows.Forms.Button]@{ Text = $d.Text; Tag = $d.Key; AutoSize = $true; Margin = (Pad 2 3 2 3) }
+        $b.Add_Click({
+            # click selects a version; clicking the selected one again shows all
+            $script:VersionFilter = ($script:VersionFilter -eq $this.Tag) ? '' : $this.Tag
+            Set-VersionButtonStyle
+            Update-OnlineList
+        })
+        $tbVersions.Controls.Add($b)
+    }
+    Set-VersionButtonStyle
+    $tbVersions.ResumeLayout()
+}
+
+function Set-VersionButtonStyle {
+    foreach ($b in $tbVersions.Controls) {
+        if ($b -isnot [Windows.Forms.Button]) { continue }
+        $active = $b.Tag -eq $script:VersionFilter
+        $b.UseVisualStyleBackColor = -not $active
+        $b.BackColor = $active ? [Drawing.Color]::SteelBlue : [Drawing.SystemColors]::Control
+        $b.ForeColor = $active ? [Drawing.Color]::White     : [Drawing.SystemColors]::ControlText
+    }
+}
+#endregion
+
 function Update-OnlineList {
     # keep the user's selection across refreshes / filter keystrokes
     $selectedUrls = @($lvOnline.SelectedItems | ForEach-Object { $_.Tag.Url })
-    $keyword = $txtSearch.Text.Trim()
     $lvOnline.BeginUpdate()
     $lvOnline.Items.Clear()
     Add-CpuFit $script:OnlineItems           # computed on the full list, so "Recommended" does not depend on the filter
+    # which images are already offline: one folder read instead of a file check per row
+    $offlineFiles = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    if (Test-Path -LiteralPath $ImageRoot) {
+        foreach ($f in Get-ChildItem -LiteralPath $ImageRoot -Recurse -File -Filter '*.wsl') { [void]$offlineFiles.Add("$($f.Directory.Name)\$($f.Name)") }
+    }
     $shown = 0
     foreach ($it in $script:OnlineItems) {
-        # real-time filter: plain substring of the URL, case-insensitive (no wildcard/regex interpretation)
-        if ($keyword -and $it.Url.IndexOf($keyword, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+        # version button: one release version, or "Other" = images without a major.minor version
+        if ($script:VersionFilter -eq '(other)') { if ($it.MajorVersion) { continue } }
+        elseif ($script:VersionFilter -and $it.MajorVersion -ne $script:VersionFilter) { continue }
         $shown++
-        $offline = Test-Path -LiteralPath (Join-Path $ImageRoot $it.Distro $it.FileName)
-        # first column = the exact URL that "Download selected" requests (shown raw, 1:1)
+        $offline = $offlineFiles.Contains("$($it.Distro)\$($it.FileName)")
+        # first column = the exact URL that a click downloads (shown raw, 1:1)
         $checksum = if ($it.ChecksumUrl) { $it.ChecksumUrl }
                     elseif ($it.Sha256)  { $it.ChecksumSource }
                     else                 { 'none published - file will not be verified' }
         $li = [Windows.Forms.ListViewItem]::new([string[]]@(
             $it.Url, $checksum, $it.Distro, $it.Version, $it.Build, $it.Arch, $it.CpuFit, (Format-Size $it.Size), ($offline ? 'Yes' : 'No')))
         $li.Tag = $it
-        $li.ToolTipText = "Downloads from:`n$($it.Url)`n`nChecksum:`n$checksum"
+        $li.ToolTipText = ($offline ? "Already offline.`n`n" : "Click the URL to download:`n") + "$($it.Url)`n`nChecksum:`n$checksum"
         $li.SubItems[7].Tag = [long]$it.Size
         if ($offline) { $li.ForeColor = [Drawing.Color]::ForestGreen }
         Set-FitStyle $li $it.CpuFit
+        # row style on every cell, then the URL cell styled as a link (underlined; blue unless the row is green/grey)
+        $rowColor = $li.ForeColor; $rowBold = $li.Font.Bold
+        $li.UseItemStyleForSubItems = $false
+        foreach ($cell in $li.SubItems) { $cell.ForeColor = $rowColor; $cell.Font = $rowBold ? $BoldFont : $lvOnline.Font }
+        $li.SubItems[0].Font = $rowBold ? $BoldLinkFont : $LinkFont
+        if ($rowColor -eq $lvOnline.ForeColor) { $li.SubItems[0].ForeColor = [Drawing.Color]::FromArgb(0, 102, 204) }
         if ($selectedUrls -contains $it.Url) { $li.Selected = $true }
         [void]$lvOnline.Items.Add($li)
     }
     Complete-ListUpdate $lvOnline
     $total = @($script:OnlineItems).Count
-    $lblSearchCount.Text = if (-not $total) { 'no scan yet' }
-                           elseif ($keyword) { "showing $shown of $total" }
-                           else { "$total images" }
+    $lblCount.Text = if (-not $total) { '' } elseif ($script:VersionFilter) { "showing $shown of $total" } else { "$total images" }
+}
+
+function Start-RegistryScan {
+    Start-Background -Title 'Scanning AlmaLinux, Rocky Linux, Ubuntu, Fedora and Debian registries...' -Script $ScanAllScript `
+        -Params @{ DirSources = $DirectorySources } -Cancellable -StopOnCancel -OnComplete {
+        param($result, $ctx, $failed)
+        if ($failed) { return }
+        $found = @($result | Where-Object { $_ })
+        if (-not $found) { Write-Log 'Scan returned no images (offline?) - registry cache left unchanged.'; return }
+        foreach ($g in $found | Group-Object Distro) { Write-Log "$($g.Name): found $($g.Count) .wsl image(s)." }
+        # a vendor that failed this time keeps its previously cached URLs instead of disappearing
+        $kept = @($script:OnlineItems | Where-Object { $_.Distro -notin $found.Distro })
+        foreach ($g in $kept | Group-Object Distro) { Write-Log "$($g.Name): no results this scan - keeping $($g.Count) cached URL(s)." }
+        $all = @($found) + $kept
+        Set-OnlineItems $all
+        Save-RegistryCache $all
+        Update-CacheLabel
+    }
+}
+
+function Start-ImageDownload([object]$Item) {
+    # Triggered by a single click on a URL.
+    if ($Item.CpuFit -notin 'Recommended', 'Compatible') {
+        $q = "$($Item.FileName)`n`nThis build will not run on this PC ($($Item.CpuFit)). Download it anyway?"
+        if ([Windows.Forms.MessageBox]::Show($form, $q, 'WSL2 Image Manager', 'YesNo', 'Question') -ne 'Yes') { return }
+    }
+    Start-Background -Title "Downloading $($Item.FileName) to $ImageRoot ..." -Script $DownloadScript `
+        -Params @{ Items = @($Item); ImageRoot = $ImageRoot } -Cancellable -OnComplete {
+            param($result, $ctx, $failed)
+            if (-not $failed) { Write-Log "Download finished: $(@($result)[-1]) new file(s)." }
+            Update-OnlineList; Update-OfflineList
+        }
 }
 
 function Complete-ListUpdate([Windows.Forms.ListView]$ListView) {
@@ -944,10 +1124,36 @@ $split.Panel2.Controls.Add($txtLog)
 
 # --- tab 1: online registry ---
 $tabOnline = [Windows.Forms.TabPage]@{ Text = 'Online registry' }
-$lvOnline  = New-ListView 'Download URL (fetched exactly as shown)', 'Checksum source', 'Distro', 'Version', 'Build', 'Arch', 'CPU fit', 'Size', 'Offline' `
+$lvOnline  = New-ListView 'Download URL (click to download - fetched exactly as shown)','Checksum source', 'Distro', 'Version', 'Build', 'Arch', 'CPU fit', 'Size', 'Offline' `
                           780, 560, 90, 80, 100, 80, 160, 80, 60
 $lvOnline.ShowItemToolTips = $true
-$BoldFont  = [Drawing.Font]::new($form.Font, [Drawing.FontStyle]::Bold)
+$lvOnline.MultiSelect = $false
+$BoldFont     = [Drawing.Font]::new($form.Font, [Drawing.FontStyle]::Bold)
+$LinkFont     = [Drawing.Font]::new($form.Font, [Drawing.FontStyle]::Underline)
+$BoldLinkFont = [Drawing.Font]::new($form.Font, [Drawing.FontStyle]::Bold -bor [Drawing.FontStyle]::Underline)
+# Pop-ups shown by our own code on MouseEnter: the standard Windows hover timer adds ~0.5 s even with
+# InitialDelay = 0, so the tip is shown/hidden explicitly for a truly immediate reaction.
+$ToolTip     = [Windows.Forms.ToolTip]::new()
+$InstantTips = @{}
+function Set-InstantTip([Windows.Forms.Control]$Control, [string]$Text) {
+    $InstantTips[$Control] = $Text
+    $Control.Add_MouseEnter({ $ToolTip.Show($InstantTips[$this], $this, 0, $this.Height + (Px 2), 120000) })
+    $Control.Add_MouseLeave({ $ToolTip.Hide($this) })
+    $Control.Add_MouseDown({ $ToolTip.Hide($this) })
+}
+
+# single click on the URL cell downloads that image; the cursor turns into a hand over URLs
+function Test-OnUrlCell($Hit) { $Hit.Item -and $Hit.SubItem -and $Hit.Item.SubItems.IndexOf($Hit.SubItem) -eq 0 }
+$lvOnline.Add_MouseClick({
+    param($s, $e)
+    if ($e.Button -ne 'Left') { return }
+    $hit = $lvOnline.HitTest($e.Location)
+    if (Test-OnUrlCell $hit) { Start-ImageDownload $hit.Item.Tag }
+})
+$lvOnline.Add_MouseMove({
+    param($s, $e)
+    $lvOnline.Cursor = (Test-OnUrlCell ($lvOnline.HitTest($e.Location))) ? [Windows.Forms.Cursors]::Hand : [Windows.Forms.Cursors]::Default
+})
 
 # copy URLs: right-click menu or Ctrl+C
 function Copy-SelectedUrls([switch]$Checksum) {
@@ -960,43 +1166,30 @@ $menuOnline = [Windows.Forms.ContextMenuStrip]::new()
 $lvOnline.ContextMenuStrip = $menuOnline
 $lvOnline.Add_KeyDown({ param($s, $e) if ($e.Control -and $e.KeyCode -eq 'C') { Copy-SelectedUrls; $e.Handled = $true } })
 
-$btnScan = New-Button 'Scan registries (AlmaLinux, Rocky Linux, Ubuntu, Fedora, Debian)' {
-    Start-Background -Title 'Scanning AlmaLinux, Rocky Linux, Ubuntu, Fedora and Debian registries...' -Script $ScanAllScript `
-        -Params @{ DirSources = $DirectorySources } -Cancellable -StopOnCancel -OnComplete {
-        param($result, $ctx, $failed)
-        if ($failed) { return }
-        $found = @($result | Where-Object { $_ })
-        foreach ($it in $found) {
-            $info = ConvertFrom-ImageFileName $it.FileName
-            $it | Add-Member -NotePropertyName Version -NotePropertyValue $info.Version -Force
-            $it | Add-Member -NotePropertyName Build   -NotePropertyValue $info.Build   -Force
-            $it | Add-Member -NotePropertyName Arch    -NotePropertyValue $info.Arch    -Force
-        }
-        # default order: distro, newest version first, newest build first
-        $script:OnlineItems = @($found | Sort-Object Distro,
-            @{ Expression = { Get-NaturalSortKey $_.Version }; Descending = $true },
-            @{ Expression = { Get-NaturalSortKey $_.Build };   Descending = $true }, Arch)
-        foreach ($g in $found | Group-Object Distro) { Write-Log "$($g.Name): found $($g.Count) .wsl image(s)." }
-        Update-OnlineList
-    }
-}
+$btnScan = New-Button 'Scan' { Start-RegistryScan }
+# registries read by a scan (folder sources come from the $DirectorySources table, so this list stays in sync)
+$registryLines = @(
+    'AlmaLinux:   https://api.github.com/repos/AlmaLinux/wsl-images/releases   (GitHub API)'
+    $DirectorySources | ForEach-Object { "$($_.Label):   $($_.Root)   (folder listings)" }
+    'Fedora:   https://fedoraproject.org/releases.json   (files come from Fedora mirrors)'
+    'Debian:   https://raw.githubusercontent.com/microsoft/WSL/master/distributions/DistributionInfo.json'
+    '              (Microsoft WSL catalog: list + checksum; files come from salsa.debian.org)'
+) | ForEach-Object { "  $_" }
+Set-InstantTip $btnScan @"
+Scan: refresh the list of available WSL images.
 
-# --- real-time URL filter ---
-$txtSearch = [Windows.Forms.TextBox]@{ Width = (Px 320); Margin = (Pad 3 5 3 3); PlaceholderText = 'keyword in URL, e.g. rocky-10, x64_v2, aarch64' }
-$txtSearch.Add_TextChanged({ Update-OnlineList })          # every keystroke re-filters
-$txtSearch.Add_KeyDown({ param($s, $e) if ($e.KeyCode -eq 'Escape') { $txtSearch.Clear(); $e.SuppressKeyPress = $true } })
-$btnClearSearch = New-Button 'Clear' { $txtSearch.Clear(); $txtSearch.Focus() } -NotAction
-$lblSearchCount = New-ToolbarLabel 'no scan yet'
-$btnDownload = New-Button 'Download selected' {
-    $sel = @($lvOnline.SelectedItems | ForEach-Object { $_.Tag })
-    if (-not $sel) { Show-Message 'Select one or more images in the list (Ctrl/Shift+click for several).'; return }
-    Start-Background -Title "Downloading $($sel.Count) image(s) to $ImageRoot ..." -Script $DownloadScript `
-        -Params @{ Items = $sel; ImageRoot = $ImageRoot } -Cancellable -OnComplete {
-            param($result, $ctx, $failed)
-            if (-not $failed) { Write-Log "Download finished: $(@($result)[-1]) new file(s)." }
-            Update-OnlineList; Update-OfflineList
-        }
-}
+Registries scanned:
+$($registryLines -join "`n")
+
+About fifty small web requests - listings and size checks only, every one is
+written to the log. No image is downloaded.
+
+The found URLs replace the list below and are saved to
+  $RegistryCachePath
+so they load instantly next time. A scan is needed about once a month
+(the date turns orange after $CacheMaxAgeDays days). Takes 20-60 seconds; Cancel stops it.
+"@
+$lblCount = New-ToolbarLabel ''
 $btnCancel = New-Button 'Cancel' {
     if (-not $script:Task) { return }
     $Shared.Cancel = $true
@@ -1006,19 +1199,17 @@ $btnCancel = New-Button 'Cancel' {
 $btnCancel.Enabled = $false
 
 $tbOnline = New-Toolbar
-$tbOnline.Controls.AddRange(@($btnScan, $btnDownload, $btnCancel, (New-ToolbarLabel "This CPU: $($Cpu.Text)  -  bold = recommended build")))
+$lblCache = New-ToolbarLabel ''
+$tbOnline.Controls.AddRange(@($btnScan, $btnCancel, $lblCache, $lblCount,
+    (New-ToolbarLabel "This CPU: $($Cpu.Text)  -  bold = recommended build  -  click a URL to download it")))
 $tbOnline.SetFlowBreak($tbOnline.Controls[$tbOnline.Controls.Count - 1], $true)
-$tbOnline.Controls.AddRange(@((New-ToolbarLabel 'Filter by URL:'), $txtSearch, $btnClearSearch, $lblSearchCount))
-$tbOnline.SetFlowBreak($lblSearchCount, $true)
-# one label per registry, so the line wraps cleanly on narrow windows
-$tbOnline.Controls.Add((New-ToolbarLabel 'Registries scanned:'))
-$tbOnline.Controls.AddRange(@(
-    (New-ToolbarLabel 'AlmaLinux  https://api.github.com/repos/AlmaLinux/wsl-images/releases')
-    (New-ToolbarLabel 'Fedora  https://fedoraproject.org/releases.json')
-    (New-ToolbarLabel 'Debian  list+checksum: Microsoft WSL catalog (raw.githubusercontent.com/microsoft/WSL), file: salsa.debian.org')
-) + @($DirectorySources | ForEach-Object { New-ToolbarLabel "$($_.Label)  $($_.Root)" }))
-$tabOnline.Controls.Add($lvOnline); $tabOnline.Controls.Add($tbOnline); $lvOnline.BringToFront()
-$lvOnline.Add_DoubleClick({ $btnDownload.PerformClick() })
+$lblCacheFile = New-ToolbarLabel "Cache file:  $RegistryCachePath"
+Set-InstantTip $lblCacheFile 'Image URLs from the last scan, loaded at startup. Delete the file to force a new scan at the next start.'
+$tbOnline.Controls.Add($lblCacheFile)
+$tbOnline.SetFlowBreak($lblCacheFile, $true)
+# version buttons (filled by Update-VersionButtons), docked below the main toolbar
+$tbVersions = New-Toolbar
+$tabOnline.Controls.Add($lvOnline); $tabOnline.Controls.Add($tbVersions); $tabOnline.Controls.Add($tbOnline); $lvOnline.BringToFront()
 
 # --- tab 2: offline images ---
 $tabOffline = [Windows.Forms.TabPage]@{ Text = 'Offline images' }
@@ -1171,9 +1362,17 @@ $form.Add_Shown({
     Write-Log "Offline images: $ImageRoot"
     Write-Log "Projects host:  $InstallRoot"
     Write-Log "CPU level:      $($Cpu.Text)"
+    Set-SplashStatus 'Reading offline images and WSL distributions...'
     Update-OfflineList
     Update-WslList
+    # offer the last scan's URLs right away; without a cache, start scanning immediately
+    Set-SplashStatus 'Loading the registry cache...'
+    $haveCache = Import-RegistryCache
+    Update-CacheLabel
+    $Splash.Close(); $Splash.Dispose()       # main window is ready
+    $form.Activate()
     $timer.Start()
+    if (-not $haveCache) { Start-RegistryScan }
 })
 $form.Add_FormClosing({
     param($s, $e)
@@ -1187,5 +1386,8 @@ $form.Add_FormClosing({
 })
 #endregion
 
-[void]$form.ShowDialog()
+Set-SplashStatus 'Opening the window...'
+# Application.Run instead of ShowDialog: ShowDialog would make the (active) splash the owner of the main window,
+# and closing the splash would then close the main window too.
+[Windows.Forms.Application]::Run($form)
 $form.Dispose()
