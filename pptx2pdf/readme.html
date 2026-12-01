@@ -1,0 +1,244 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 3.2 Final//EN">
+<HTML>
+<HEAD>
+<META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=iso-8859-1">
+<TITLE>pptx2pdf - The Mighty PowerPoint-to-PDF Machine</TITLE>
+</HEAD>
+<BODY BGCOLOR="#FFFFFF" TEXT="#000000" LINK="#0000CC" VLINK="#551A8B">
+
+<A NAME="top"></A>
+<P><FONT SIZE="6"><B>pptx2pdf - The Mighty PowerPoint-to-PDF Machine</B></FONT></P>
+
+<BLOCKQUOTE>
+<P><I>&quot;Other languages print to a console. PowerShell opens <B>windows</B>.&quot;</I><BR>
+- Ancient sysadmin proverb, probably</P>
+</BLOCKQUOTE>
+
+<P>Welcome, traveller. You have found the finest PowerPoint-to-PDF converter ever written
+in the finest scripting language ever conceived. Python needs <B>pip install tkinter-something</B>.
+Bash needs an X server and a prayer. JavaScript needs 400 MB of <B>node_modules</B> and an
+Electron to boil a kettle. <B>PowerShell</B> simply says
+<B>Add-Type -AssemblyName System.Windows.Forms</B>, and a real, native, DPI-crisp Windows
+window appears - like a butler who was waiting behind the curtain the whole time.</P>
+
+<P>This folder contains one script for the civilised human with a mouse. (Terminal purists
+were offered a command-line edition. They declined, muttering something about <B>vim</B>.)</P>
+
+<TABLE BORDER="1" CELLPADDING="5" CELLSPACING="0">
+<TR BGCOLOR="#E8E8E8">
+  <TH ALIGN="LEFT">File</TH>
+  <TH ALIGN="LEFT">What it is</TH>
+  <TH ALIGN="LEFT">Runs on</TH>
+</TR>
+<TR VALIGN="TOP">
+  <TD><A HREF="pptx2pdf-gui.ps1"><B>pptx2pdf-gui.ps1</B></A></TD>
+  <TD>The converter: folder pickers, progress bar and a colour-coded log.</TD>
+  <TD>PowerShell 7</TD>
+</TR>
+<TR VALIGN="TOP">
+  <TD>Desktop shortcut <B>PPTX to PDF</B> (optional, see below)</TD>
+  <TD>Launches the GUI with no console window.</TD>
+  <TD>-</TD>
+</TR>
+</TABLE>
+
+<P><FONT SIZE="2"><B>Contents:</B>
+<A HREF="#quick">Quick start</A> |
+<A HREF="#how">How it works</A> |
+<A HREF="#design">Design decisions</A> |
+<A HREF="#gui">The GUI</A> |
+<A HREF="#win10">Tale #1: Windows 10</A> |
+<A HREF="#win7">Tale #2: Windows 7</A> |
+<A HREF="#compat">Compatibility</A></FONT></P>
+
+<HR>
+
+<A NAME="quick"></A>
+<P><FONT SIZE="5"><B>Quick start</B></FONT></P>
+
+<P>Drop your presentations into a folder called <B>PPTXs</B> on your Desktop. The PDFs land in
+<B>PDFs</B> on your Desktop. Both folders are created automatically if they don't exist.</P>
+
+<P>Double-click <B>PPTX to PDF</B> on the desktop (or run <B>pwsh .\pptx2pdf-gui.ps1</B>).
+Check the folders (or Browse... elsewhere). Press <B>Convert</B> (or just hit Enter). Sip coffee.</P>
+
+<P><B>Create the desktop shortcut</B> (run once, from this folder, in PowerShell 7):</P>
+<PRE>
+$ws  = New-Object -ComObject WScript.Shell
+$lnk = $ws.CreateShortcut("$([Environment]::GetFolderPath('Desktop'))\PPTX to PDF.lnk")
+$lnk.TargetPath = (Get-Command pwsh).Source
+$lnk.Arguments  = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PWD\pptx2pdf-gui.ps1`""
+$lnk.Save()
+</PRE>
+
+<P><B>Requirements:</B> Windows, Microsoft PowerPoint installed, and
+PowerShell 7 (installed via <B>winget install Microsoft.PowerShell</B>).</P>
+
+<HR>
+
+<A NAME="how"></A>
+<P><FONT SIZE="5"><B>How it works</B></FONT></P>
+
+<P>The secret ingredient is <B>COM automation</B>: a 1990s technology that lets one program
+remote-control another. PowerShell grabs PowerPoint by the collar, tells it to open a file
+invisibly, and makes it export a PDF. PowerPoint does all the hard rendering work;
+PowerShell takes all the credit. As is tradition.</P>
+
+<P ALIGN="CENTER"><IMG SRC="img/flow.gif" WIDTH="720" HEIGHT="1140" BORDER="0"
+ALT="Flowchart: find PowerPoint files, open each one hidden in PowerPoint, save as PDF, move to destination, quit PowerPoint"><BR>
+<FONT SIZE="2"><I>Figure 1 - The conversion loop</I></FONT></P>
+
+<P>And here is the conversation between the actors, for those who enjoy office drama:</P>
+
+<P ALIGN="CENTER"><IMG SRC="img/sequence.gif" WIDTH="980" HEIGHT="720" BORDER="0"
+ALT="Sequence diagram: You, the GUI script, PowerPoint and the file system exchanging messages"><BR>
+<FONT SIZE="2"><I>Figure 2 - Who talks to whom</I></FONT></P>
+
+<A NAME="design"></A>
+<P><FONT SIZE="4"><B>Design decisions worth bragging about</B></FONT></P>
+
+<UL>
+<LI><B>Read-only, windowless opening.</B> <B>Open(path, msoTrue, msoFalse, msoFalse)</B> means
+your originals are never touched and you are not assaulted by 40 PowerPoint windows.</LI>
+<LI><B>One bad file doesn't ruin the party.</B> Each file has its own <B>try/catch</B>; failures
+are logged in red and the batch continues.</LI>
+<LI><B>PowerPoint always goes home.</B> A <B>finally</B> block calls <B>Quit()</B> and releases
+the COM object, so no zombie <B>POWERPNT.EXE</B> haunts Task Manager.</LI>
+<LI><B>Magic numbers instead of interop assemblies.</B> <B>32</B> <I>is</I> <B>ppSaveAsPDF</B>.
+Using the number avoids depending on the Office developer libraries being loadable.</LI>
+<LI><B>Lock files are ignored.</B> PowerPoint leaves <B>~$Deck.pptx</B> crumbs while a file is
+open; we politely step over them.</LI>
+</UL>
+
+<A NAME="gui"></A>
+<P><FONT SIZE="4"><B>The GUI, and why it is crisp</B></FONT></P>
+
+<P>The GUI is built from plain WinForms controls arranged in a <B>TableLayoutPanel</B> - a grid
+where each control sizes itself from its font. No hard-coded pixel coordinates anywhere.</P>
+
+<P>The first version ran on Windows PowerShell 5.1, whose <B>powershell.exe</B> is
+<B>DPI-unaware</B>: Windows rendered the window at 100% and then stretched it like a JPEG to
+150%. Blurry buttons. Shameful. The fix was one line on PowerShell 7 (.NET 8+):</P>
+
+<PRE>
+[System.Windows.Forms.Application]::SetHighDpiMode('PerMonitorV2')
+</PRE>
+
+<P>...plus asking the form to convert its &quot;100%-sized&quot; window dimensions to real pixels
+on load (<B>LogicalToDeviceUnits</B>). Result at 150% scaling: a sharp 1080&times;720 window.
+Drag it to another monitor with different scaling and it re-renders itself. Try <I>that</I>
+with a batch file.</P>
+
+<P>Folder choices are remembered in <B>%APPDATA%\pptx2pdf\settings.json</B>.</P>
+
+<P><FONT SIZE="4"><B>Known quirk</B></FONT></P>
+
+<P>The destination is a <B>flat</B> folder. If <B>A\Intro.pptx</B> and <B>B\Intro.pptx</B> both
+exist, the second one's PDF overwrites the first. PowerShell is the best language in the world,
+but it cannot put two files with the same name in the same folder. Nobody can. Not even Rust.</P>
+
+<HR>
+
+<A NAME="win10"></A>
+<P><FONT SIZE="5"><B>Tale #1 - The Windows 10 Backport:</B> <I>&quot;A Short Trip Next Door&quot;</I></FONT></P>
+
+<P>It was a grey Tuesday when the request arrived: <I>&quot;Can we run this on the old Windows 10
+laptop?&quot;</I> Our hero cracked their knuckles, expecting a saga. What they got was a short story.</P>
+
+<P><B><U>Chapter 1 - PowerShell 7.</U></B> Windows 10 is fully supported by PowerShell 7. On
+Windows 10 1809 or later, <B>winget</B> is there (via the <I>App Installer</I> from the Store),
+so the exact same <B>winget install Microsoft.PowerShell</B> works. On older builds without
+winget, the MSI from GitHub does the job. One wrinkle: depending on how it's installed,
+<B>pwsh.exe</B> lives either in <B>C:\Program Files\PowerShell\7\</B> (MSI) or behind the app
+alias in <B>%LOCALAPPDATA%\Microsoft\WindowsApps\</B> (Store-style package, which is what winget often installs).
+The desktop shortcut must point to whichever one exists.</P>
+
+<P><B><U>Chapter 2 - DPI.</U></B> <B>PerMonitorV2</B> awareness arrived in Windows 10
+<B>1703</B> (Creators Update). On anything newer, the GUI behaves exactly as on Windows 11. On an
+ancient pre-1703 build, WinForms quietly falls back to an older DPI mode - text stays sharp, but
+moving the window between monitors with different scaling may leave it slightly mis-sized.
+A cosmetic footnote, not a plot twist.</P>
+
+<P><B><U>Chapter 3 - PowerPoint.</U></B> Any Microsoft 365 / Office 2016+ PowerPoint exports PDF
+through the same <B>SaveAs(..., 32)</B> call. No changes.</P>
+
+<P><B><U>Chapter 4 - The twist.</U></B> Windows 10 itself left mainstream support in October 2025,
+and its consumer Extended Security Updates ran out in October 2026. The tool will keep working,
+but the laptop is now living on borrowed time.</P>
+
+<P><B>Verdict:</B> copy <B>pptx2pdf-gui.ps1</B>, install PowerShell 7, recreate the shortcut.
+<B>Effort: ~10 minutes. Code changes: zero.</B> PowerShell shrugs. <I>&quot;Was that it?&quot;</I></P>
+
+<HR>
+
+<A NAME="win7"></A>
+<P><FONT SIZE="5"><B>Tale #2 - The Windows 7 Backport:</B> <I>&quot;There and Back Again&quot;</I></FONT></P>
+
+<P>Then came the <I>other</I> request. Somewhere, in a basement, a Windows 7 PC hums next to a
+projector, and it too wants PDFs. Our hero packed provisions.</P>
+
+<P><B><U>Chapter 1 - The bridge is out.</U></B> PowerShell 7.3 and later are built on .NET
+versions that do not support Windows 7. The last PowerShell 7 that runs there is
+<B>7.2 LTS</B>, which is itself out of support since late 2024. You <I>can</I> build the bridge
+from old planks - but nobody is maintaining those planks anymore.</P>
+
+<P><B><U>Chapter 2 - The native road.</U></B> Windows 7 ships with ancient PowerShell
+<B>2.0</B>, which doesn't even know <B>Get-ChildItem -File</B>. You must first install
+<B>.NET Framework 4.8</B> and <B>WMF 5.1</B> (Windows Management Framework) on top of
+Windows 7 SP1, giving you Windows PowerShell 5.1 - the same one that produced the blurry window
+in the first place.</P>
+
+<P><B><U>Chapter 3 - Rewriting the GUI for the old kingdom.</U></B> The GUI script uses several
+PowerShell-7-only treasures that must be melted down:</P>
+
+<TABLE BORDER="1" CELLPADDING="5" CELLSPACING="0">
+<TR BGCOLOR="#E8E8E8">
+  <TH ALIGN="LEFT">Modern feature</TH>
+  <TH ALIGN="LEFT">Windows 7 / PS 5.1 replacement</TH>
+</TR>
+<TR><TD><B>#Requires -Version 7</B></TD><TD>remove it</TD></TR>
+<TR><TD>Ternary <B>cond ? a : b</B></TD><TD>plain <B>if / else</B></TD></TR>
+<TR><TD><B>SetHighDpiMode('PerMonitorV2')</B></TD><TD>P/Invoke <B>user32.dll!SetProcessDPIAware()</B> via <B>Add-Type</B></TD></TR>
+<TR><TD><B>FolderBrowserDialog.UseDescriptionForTitle</B></TD><TD>remove (doesn't exist in .NET Framework)</TD></TR>
+<TR><TD><B>LogicalToDeviceUnits</B></TD><TD>works - .NET Framework 4.7+ has it</TD></TR>
+</TABLE>
+
+<P><B><U>Chapter 4 - The DPI dragon is smaller here.</U></B> Windows 7 has no per-monitor DPI at
+all - that only arrived in Windows 8.1. There's only <I>system</I> DPI awareness, one scaling
+factor for all screens. Ironically this makes things simpler: <B>SetProcessDPIAware()</B> plus
+the <B>TableLayoutPanel</B> layout gives a crisp window on a single monitor, which is what the
+basement PC has anyway.</P>
+
+<P><B><U>Chapter 5 - The Office gatekeeper.</U></B> Current Microsoft 365 apps no longer support
+Windows 7. The basement needs a perpetual Office version that still runs there (Office 2013 or
+2016). Good news: the <B>SaveAs(path, 32)</B> PDF export has existed since Office 2010, so the
+conversion core works unchanged.</P>
+
+<P><B><U>Chapter 6 - The security elephant.</U></B> Windows 7 has had no security updates since
+January 2023 (ESU included). Opening presentations from the internet on it is like reading mail
+in a house without doors. Keep it offline, feed it trusted files only.</P>
+
+<P><B>Verdict:</B> possible, with a dedicated &quot;legacy&quot; copy of the GUI script
+(~20 lines changed), two framework installs and an old Office. <B>Effort: an afternoon, plus a
+quiet conversation about retiring that PC.</B> The good news: the conversion core itself
+(COM + <B>SaveAs</B>) is plain PowerShell 5.1-compatible code and needs no edits at all - only
+the window around it has to time-travel. Somewhere, a PowerShell cmdlet smiles smugly.</P>
+
+<HR>
+
+<A NAME="compat"></A>
+<P><FONT SIZE="5"><B>Compatibility at a glance</B></FONT></P>
+
+<P ALIGN="CENTER"><IMG SRC="img/compat.gif" WIDTH="900" HEIGHT="340" BORDER="0"
+ALT="Compatibility: Windows 11 and Windows 10 1703+ run the GUI with PowerShell 7; Windows 7 SP1 needs WMF 5.1, .NET 4.8 and GUI edits"><BR>
+<FONT SIZE="2"><I>Figure 3 - Where it runs</I></FONT></P>
+
+<HR>
+
+<P><FONT SIZE="2"><I>Made with PowerShell - the only language where <B>New-Object</B> can summon
+both a PowerPoint and a window, and <B>Get-Help</B> actually helps.</I></FONT></P>
+
+<P><FONT SIZE="2"><A HREF="#top">Back to top</A></FONT></P>
+
+</BODY>
+</HTML>
