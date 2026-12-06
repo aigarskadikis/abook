@@ -1,0 +1,10 @@
+[Unit]
+Description=Auto-backup folders to external drive %i
+# started by /etc/udev/rules.d/99-autobackup.rules when the drive appears
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/autobackup %i
+TimeoutStartSec=infinity
+Nice=10
+IOSchedulingClass=idle
