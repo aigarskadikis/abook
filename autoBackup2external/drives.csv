@@ -1,0 +1,12 @@
+# Folder -> external drive mapping for autobackup.
+# Columns:
+#   uuid          filesystem UUID of the drive partition (see: lsblk -o NAME,UUID,LABEL)
+#   source        folder to back up; its CONTENTS are copied (trailing slash is implied)
+#   target_subdir folder on the drive (relative to the drive root); empty = drive root
+#   delete        yes = mirror (delete files on drive that no longer exist in source), no = only add/update
+#   comment       free text, ignored
+# One drive may appear on several lines (several folders -> one drive).
+# Lines starting with # are ignored. Commas inside fields are not supported.
+uuid,source,target_subdir,delete,comment
+690362A20804667A,/home/user/Documents/,,yes,Hitachi HTS541612J9SA00 120GB (NTFS)
+43C74E364C2EC450,/home/user/Pictures/,,yes,FUJITSU MHY2160BH 149GB NTFS
