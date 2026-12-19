@@ -8,6 +8,7 @@ Env:  AUTOBACKUP_CONF=/path/drives.csv   (default /etc/autobackup/drives.csv)
       AUTOBACKUP_DRYRUN=1                (rsync --dry-run, still mounts/unmounts)
       AUTOBACKUP_NOUNMOUNT=1             (leave the drive mounted afterwards)
       AUTOBACKUP_NOPOWEROFF=1            (unmount only, skip "Safely Remove" power-off)
+      AUTOBACKUP_LOGDIR=/tmp             (where per-job rsync output/error files are written)
 """
 import csv
 import fcntl
@@ -22,6 +23,7 @@ CONF = os.environ.get("AUTOBACKUP_CONF", "/etc/autobackup/drives.csv")
 DRYRUN = os.environ.get("AUTOBACKUP_DRYRUN") == "1"
 NOUNMOUNT = os.environ.get("AUTOBACKUP_NOUNMOUNT") == "1"
 NOPOWEROFF = os.environ.get("AUTOBACKUP_NOPOWEROFF") == "1"
+LOGDIR = os.environ.get("AUTOBACKUP_LOGDIR", "/tmp")
 MOUNT_WAIT = 30  # seconds to wait for the desktop automounter before mounting ourselves
 UNIX_FS = {"ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "zfs"}
 YES = {"yes", "y", "true", "1"}
@@ -132,7 +134,7 @@ def main():
         base = ["-aH"]
     else:  # ntfs / fuseblk / exfat / vfat: no unix owners/permissions, coarse timestamps
         base = ["-rt", "--modify-window=2"]
-    base += ["--partial", "--human-readable", "--info=stats1,progress0",
+    base += ["--verbose", "--partial", "--human-readable", "--info=stats1,progress0",
              "--exclude=System Volume Information", "--exclude=$RECYCLE.BIN"]
     if DRYRUN:
         base += ["--dry-run", "--itemize-changes"]
@@ -152,13 +154,20 @@ def main():
             failed = True
             continue
         opts = base + (["--delete"] if job["delete"] else [])
+        # per-job log files: progress (stdout) and errors / files not synced (stderr)
+        name = (job["sub"].strip("/") or os.path.basename(src.rstrip("/"))).replace("/", "_")
+        stamp = time.strftime("%Y.%m.%d.%H.%M")
+        out_log = os.path.join(LOGDIR, f"output_{name}_{stamp}.txt")
+        err_log = os.path.join(LOGDIR, f"error_{name}_{stamp}.txt")
         L(f"rsync {src} -> {dst} (delete={'yes' if job['delete'] else 'no'})")
+        L(f"progress: {out_log}  errors: {err_log}")
         start = time.monotonic()
-        rc = subprocess.run(["rsync", *opts, src, dst]).returncode
+        with open(out_log, "w") as out, open(err_log, "w") as err:
+            rc = subprocess.run(["rsync", *opts, src, dst], stdout=out, stderr=err).returncode
         if rc == 0:
             L(f"OK: {src} done in {time.monotonic() - start:.0f}s")
         else:
-            L(f"FAIL: rsync exit code {rc} for {src}")
+            L(f"FAIL: rsync exit code {rc} for {src} (see {err_log})")
             failed = True
 
     # unmount
