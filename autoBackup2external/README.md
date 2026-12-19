@@ -218,6 +218,30 @@ Example of a successful run:
 
 If any job fails, the run ends with `finished WITH ERRORS`. The service then shows as `failed` in `systemctl status` and `systemctl --failed`.
 
+### Per-job rsync log files in /tmp
+
+Each rsync job also writes two files to `/tmp`. The timestamp is when the job started, as `YYYY.MM.DD.hh.mm`:
+
+| File | Content |
+|---|---|
+| `/tmp/output_<name>_<YYYY.MM.DD.hh.mm>.txt` | rsync's normal output (`--verbose`): every file copied or deleted, then the transfer summary |
+| `/tmp/error_<name>_<YYYY.MM.DD.hh.mm>.txt` | rsync's error output: files that could not be synchronized and why (permission denied, file vanished, disk full, ...). Empty after a clean run |
+
+`<name>` is the job's `target_subdir`, or the source folder's name if `target_subdir` is empty. A `/` in the name becomes `_`. This follows the manual method:
+
+```bash
+rsync --archive --verbose /home/user/500GB/ /media/user/5016845267F3AC75/500GB/ --delete \
+    > /tmp/output_500GB.txt 2> /tmp/error_500GB.txt
+```
+
+Both file paths appear in the journal next to the `rsync ... -> ...` line. To watch a running backup:
+
+```bash
+tail -f /tmp/output_500GB_*.txt
+```
+
+Set `AUTOBACKUP_LOGDIR` to write the files to another folder. `/tmp` is cleared at reboot, so copy any files you want to keep.
+
 ---
 
 ## Running manually and testing
@@ -230,6 +254,7 @@ Both scripts can run by hand, as root or as your normal user if your user mounte
 | `AUTOBACKUP_DRYRUN=1` | `rsync --dry-run --itemize-changes`: shows what would be copied and changes nothing |
 | `AUTOBACKUP_NOUNMOUNT=1` | Leave the drive mounted at the end (this also skips the power-off) |
 | `AUTOBACKUP_NOPOWEROFF=1` | Unmount only and skip the *Safely Remove* power-off |
+| `AUTOBACKUP_LOGDIR=/path` | Folder for the per-job `output_*` / `error_*` rsync log files (default `/tmp`) |
 
 ```bash
 # dry run from the project folder, drive stays mounted
@@ -253,7 +278,7 @@ The rsync options depend on the drive's filesystem:
 | ext2/3/4, xfs, btrfs, f2fs, zfs | `-aH` | Full archive: permissions, owners, symlinks, hard links, times |
 | ntfs (`fuseblk`), exfat, vfat, others | `-rt --modify-window=2` | These filesystems cannot store Unix owners and permissions, and FAT stores times in 2-second steps. Only content and modification times are compared, which avoids copying everything again on every run. |
 
-Always added: `--partial --human-readable --info=stats1,progress0`, and excludes for `System Volume Information` and `$RECYCLE.BIN`. `--delete` is added for lines with `delete=yes`.
+Always added: `--verbose --partial --human-readable --info=stats1,progress0`, and excludes for `System Volume Information` and `$RECYCLE.BIN`. `--delete` is added for lines with `delete=yes`.
 
 Because rsync copies **only changed files**, the first run takes long and later runs are fast.
 

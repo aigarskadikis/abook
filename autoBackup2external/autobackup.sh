@@ -7,6 +7,7 @@
 #       AUTOBACKUP_DRYRUN=1                (rsync --dry-run, still mounts/unmounts)
 #       AUTOBACKUP_NOUNMOUNT=1             (leave the drive mounted afterwards)
 #       AUTOBACKUP_NOPOWEROFF=1            (unmount only, skip "Safely Remove" power-off)
+#       AUTOBACKUP_LOGDIR=/tmp             (where per-job rsync output/error files are written)
 set -uo pipefail
 
 UUID="${1:?usage: $0 <filesystem-uuid>}"
@@ -14,6 +15,7 @@ CONF="${AUTOBACKUP_CONF:-/etc/autobackup/drives.csv}"
 DRYRUN="${AUTOBACKUP_DRYRUN:-0}"
 NOUNMOUNT="${AUTOBACKUP_NOUNMOUNT:-0}"
 NOPOWEROFF="${AUTOBACKUP_NOPOWEROFF:-0}"
+LOGDIR="${AUTOBACKUP_LOGDIR:-/tmp}"
 MOUNT_WAIT=30      # seconds to wait for the desktop automounter before mounting ourselves
 
 log() { echo "[autobackup $UUID] $*"; }
@@ -67,7 +69,7 @@ case "$FSTYPE" in
     *)  # ntfs / fuseblk / exfat / vfat: no unix owners/permissions, coarse timestamps
         RSYNC_OPTS=(-rt --modify-window=2) ;;
 esac
-RSYNC_OPTS+=(--partial --human-readable --info=stats1,progress0
+RSYNC_OPTS+=(--verbose --partial --human-readable --info=stats1,progress0
              --exclude='System Volume Information' --exclude='$RECYCLE.BIN')
 [[ "$DRYRUN" == 1 ]] && RSYNC_OPTS+=(--dry-run --itemize-changes)
 
@@ -80,12 +82,21 @@ for idx in "${!SRCS[@]}"; do
     [[ "$del" == yes || "$del" == y || "$del" == true || "$del" == 1 ]] && opts+=(--delete)
     if [[ ! -d "$src" ]]; then log "SKIP: source $src does not exist"; FAILED=1; continue; fi
     mkdir -p "$dst" || { log "FAIL: cannot create $dst"; FAILED=1; continue; }
+    # per-job log files: progress (stdout) and errors / files not synced (stderr)
+    name="${sub#/}"; name="${name%/}"
+    [[ -n "$name" ]] || name=$(basename "${src%/}")
+    name="${name//\//_}"
+    stamp=$(date +%Y.%m.%d.%H.%M)
+    out_log="$LOGDIR/output_${name}_${stamp}.txt"
+    err_log="$LOGDIR/error_${name}_${stamp}.txt"
     log "rsync $src -> $dst (delete=$del)"
+    log "progress: $out_log  errors: $err_log"
     start=$(date +%s)
-    if rsync "${opts[@]}" "$src" "$dst"; then
+    if rsync "${opts[@]}" "$src" "$dst" > "$out_log" 2> "$err_log"; then
         log "OK: $src done in $(( $(date +%s) - start ))s"
     else
-        log "FAIL: rsync exit code $? for $src"; FAILED=1
+        rc=$?
+        log "FAIL: rsync exit code $rc for $src (see $err_log)"; FAILED=1
     fi
 done
 
