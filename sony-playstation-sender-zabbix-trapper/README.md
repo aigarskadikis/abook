@@ -33,6 +33,7 @@ controller you grab, the same button does the same thing.
 | PlayStation 2 DualShock 2 | SCPH-10010 | Twin USB adapter | `psx1` / `psx2` |
 | PlayStation 3 DualShock 3 | CECHZC1U | USB cable | `ds3` |
 | PlayStation 4 DualShock 4 | CUH-ZCT2E | USB cable | `ds4` |
+| PlayStation 3 Blu-ray remote | CECHZR1E | Bluetooth | `bdremote` |
 
 The PS1 and PS2 controllers have Sony's own plug, not USB. They go into a USB
 adapter that Linux knows as **"Twin USB Joystick"** (USB ID `0810:0001`). It
@@ -42,6 +43,10 @@ script, and it doesn't need to.
 
 The PS3 and PS4 controllers plug straight into USB with their charging cable.
 Linux has drivers for them built in.
+
+The PS3 Blu-ray remote (not in the photo, it was on the sofa) is Bluetooth only
+and needs a one-time setup: see
+[The PS3 Blu-ray remote](#the-ps3-blu-ray-remote).
 
 A DualSense (PS5) controller should also work and shows up as `ds5`, but
 nobody has tried it yet.
@@ -192,7 +197,7 @@ names as `zabbix_sender`, so there's nothing new to learn.
 | `-s` | `--host` | `psjoy` | Zabbix **host name** the items belong to |
 | | `--first-key` | `firstKey` | Item that ✕ Cross (0) and □ Square (1) control |
 | | `--second-key` | `secondKey` | Item that ○ Circle (0) and △ Triangle (1) control |
-| `-c` | `--controller` | all | Only listen to this controller (`psx1`, `psx2`, `ds3`, `ds4`, ...). Repeat for more |
+| `-c` | `--controller` | all | Only listen to this controller (`psx1`, `psx2`, `ds3`, `ds4`, `bdremote`, ...). Repeat for more |
 | | `--sender` | `zabbix_sender` | Path to the `zabbix_sender` program |
 | | `--dry-run` | off | Print what would be sent, send nothing |
 | `-v` | `--verbose` | off | Also show Zabbix's reply for successful sends |
@@ -204,6 +209,84 @@ in and pick the two you want:
 ```
 ./psswitch.py -s psjoy -c ds4 -c psx2
 ```
+
+---
+
+## The PS3 Blu-ray remote
+
+The CECHZR1E is a TV-style remote with ✕ □ ○ △ on it, so it flips the same two
+switches. It has no cable and no infrared, only Bluetooth.
+
+Tested on Debian 13 with BlueZ 5.82 (BlueZ is Linux's Bluetooth software).
+
+### Read this first: the security trade-off
+
+The remote refused normal Bluetooth pairing in our test, and BlueZ only accepts
+input from paired devices. To use the remote, you have to switch that rule off:
+
+- It applies to **every** classic Bluetooth input device, not just this remote.
+- Someone within radio range could pretend to be a device you trust and send
+  key presses to your computer.
+- The link to the remote isn't encrypted.
+
+So turn it on to play and off when you're done. Not on a computer that matters.
+
+### Setup
+
+1. Allow unpaired input devices and restart Bluetooth. This briefly drops all
+   Bluetooth devices, headphones included:
+
+   ```
+   sudo sed -i -E 's/^#?ClassicBondedOnly=true$/ClassicBondedOnly=false/' /etc/bluetooth/input.conf
+   sudo systemctl restart bluetooth
+   ```
+
+2. Unplug any PS3 the remote belongs to. Run `bluetoothctl` and type `scan on`.
+3. Hold **START + ENTER** on the remote for at least 5 seconds, until
+   `BD Remote Control` appears with its address.
+4. Use that address, and skip `pair`:
+
+   ```
+   trust XX:XX:XX:XX:XX:XX
+   connect XX:XX:XX:XX:XX:XX
+   scan off
+   ```
+
+5. Let go of START + ENTER and press any other button. Even if `connect`
+   reported an error, the remote can connect by itself now. Check with
+   `./psreader.py --list`:
+
+   ```
+   bdremote /dev/input/event15  PS3 Blu-ray remote (CECHZR1x)
+   ```
+
+Then run it, alone or with all the other controllers (leave out `-c`):
+
+```
+./psswitch.py -s psjoy -c bdremote
+```
+
+### When you're done
+
+Turn the rule back on:
+
+```
+sudo sed -i 's/^ClassicBondedOnly=false$/ClassicBondedOnly=true/' /etc/bluetooth/input.conf
+sudo systemctl restart bluetooth
+```
+
+The remote stops working until you repeat step 1. `trust` is remembered, so you
+shouldn't need the other steps again: just press a button.
+
+### Its little habits
+
+- **It naps.** It disconnects to save power. The script waits and picks it up
+  again when you press a button. That wake-up press may get lost, so press again
+  if no line appears.
+- **It can sleep through the start.** With `-c bdremote` the script waits for it.
+  Without `-c`, at least one controller must be awake when the script starts.
+- **It's monogamous.** While a script runs, the desktop doesn't see the remote's
+  buttons, and neither does a second copy of the script.
 
 ---
 
@@ -257,10 +340,12 @@ TCP traffic through to that port (`10051` by default).
 
 | Message | What to do |
 |---|---|
-| `No PlayStation controller found.` | Plug one in and check `lsusb` |
+| `No PlayStation controller found.` | Plug one in and check `lsusb`. For the Blu-ray remote, press a button to wake it or use `-c bdremote` |
 | `Controller(s) not found: ds3 (found: psx1, psx2, ds4).` | A `-c` name isn't connected. Run `./psreader.py --list` |
 | `Permission denied on /dev/input/eventN` | See "Permission denied?" in `how-it-works.md` |
 | `zabbix_sender not found` | Install the Zabbix sender package |
+| `bdremote: disconnected, press a button on it to wake it.` | Do what it says. The script keeps running |
+| `bdremote: no exclusive use (...)` | Another copy of `psreader.py` or `psswitch.py` has the remote. Stop it |
 | `psx1: device disconnected.` | See below |
 
 **`psx1: device disconnected.` right after plugging in a pad?** That's the
@@ -283,6 +368,6 @@ how hard you press it.
 | File | What it does |
 |---|---|
 | `psswitch.py` | **The star:** four face buttons on any controller → two Zabbix switches |
-| `psreader.py` | Reads all PS1/PS2/PS3/PS4 controllers at once and prints every button. Used by `psswitch.py` |
+| `psreader.py` | Reads all PS1/PS2/PS3/PS4 controllers and the PS3 Blu-ray remote at once and prints every button. Used by `psswitch.py` |
 | `how-it-works.md` | How Linux turns a 1994 controller into readable events, step by step |
 | `real-life-example.md` | Flipping real Zabbix items, including keys with macros |
