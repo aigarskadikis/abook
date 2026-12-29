@@ -1,16 +1,3 @@
-> **⚠️ Warning: a machine wrote this.**
->
-> Every word below was produced by AI: a glorified autocomplete that has never
-> held a PlayStation controller, never blown dust out of a cartridge, and never
-> felt the shame of a memory card error. It doesn't *understand* Zabbix. It just
-> guessed which words usually come next, very confidently, burning a small lake
-> of cooling water in the process.
->
-> Is it correct? Maybe. It *sounds* correct, which is the whole problem. Test
-> everything yourself. Trust nothing. And if it breaks your monitoring, don't
-> blame the human who pasted this in. Blame the robot. It can't feel bad about
-> it anyway.
-
 # Simulation: two switches on any PlayStation controller
 
 Remember the grey PlayStation controller from 1994? And the three generations
