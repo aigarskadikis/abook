@@ -89,7 +89,7 @@ sequenceDiagram
     WSL-->>GUI: imported
     GUI->>Linux: add "hostname = web-shop" to /etc/wsl.conf
     GUI->>WSL: restart distro, read hostname back
-    GUI->>You: Windows Terminal opens inside the new distro
+    GUI->>You: Terminal window opens inside the new distro
 ```
 
 ### Naming rules
@@ -119,7 +119,8 @@ The dialog shows each rule with a green ✓ or red ✗ as you type, names the fi
 - **Hostname.** Every supported image already ships `/etc/wsl.conf` with `[boot] systemd=true`. The tool *adds*
   `[network] hostname = <name>` without removing anything, writes `/etc/hostname`, restarts the distro once and
   checks the result.
-- **Terminal.** A new Windows Terminal window opens inside the distro.
+- **Terminal.** A new Windows Terminal window opens inside the distro (a classic console window if Windows Terminal
+  is not installed, as is common on Windows 10).
 
 > **Note:** imported distros log in as **root**. WSL's first-start user setup only runs for `wsl --install`, not for
 > `wsl --import`. Create a normal user yourself if you need one.

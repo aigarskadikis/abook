@@ -8,16 +8,16 @@
 
 ## 1. Shape of the code
 
-Everything lives in one PowerShell 7.7 script, `wsl.ps1` (about 1,190 lines), plus `create-shortcut.cmd`. The script is
+Everything lives in one PowerShell 7 script, `wsl.ps1` (about 1,190 lines), plus `create-shortcut.cmd`. The script is
 organised into `#region` blocks, top to bottom:
 
 | Region / block | Responsibility |
 |---|---|
 | Header + `param()` | Comment-based help; `-ImageRoot`, `-InstallRoot` |
-| Startup | `#Requires -Version 7.7`, settings load, WinForms, DPI mode, splash, cached C# helper DLL, `WSL_UTF8` |
+| Startup | `#Requires -Version 7.4`, settings load, WinForms, DPI mode, splash, cached C# helper DLL, `WSL_UTF8` |
 | Shared state | `$Shared` (synchronized hashtable), `$LogQueue` (concurrent queue), `$script:Task`, `$script:OnlineItems`, `$script:ActionButtons` |
 | Background scripts | `$DirectorySources` table, `$ScanAlmaScript`, `$ScanFedoraScript`, `$ScanDebianScript`, `$ScanDirectoryScript`, `$ScanAllScript`, `$DownloadScript`, `$ImportScript`, `$UnregisterScript` |
-| Helpers | formatting, logging, `Test-ProjectName`, `Get-WslDistributions`, `Open-DistroTerminal`, `Get-OfflineImages`, `ConvertFrom-ImageFileName`, `Get-NaturalSortKey` |
+| Helpers | formatting, logging, `Test-ProjectName`, `Get-WslProblem`, `Get-WslDistributions`, `Open-DistroTerminal`, `Get-OfflineImages`, `ConvertFrom-ImageFileName`, `Get-NaturalSortKey` |
 | CPU compatibility | `Get-CpuLevel`, `Get-ImageRequirement`, `Add-CpuFit`, `Set-FitStyle` |
 | Background task runner | `Start-Background`, `Complete-Background`, `Set-Busy` |
 | List refreshers | `Update-OnlineList`, `Update-OfflineList`, `Update-WslList`, `Complete-ListUpdate`, `Format-LastUsed` |
@@ -62,7 +62,7 @@ sequenceDiagram
     participant OS as Windows
 
     User->>S: pwsh -File wsl.ps1 (shortcut adds -WindowStyle Hidden)
-    S->>S: #Requires -Version 7.7 (refuses older PowerShell)
+    S->>S: #Requires -Version 7.4 (refuses older PowerShell)
     S->>S: read %APPDATA%\WSL2ImageManager\settings.json<br/>(InstallRoot unless -InstallRoot was passed)
     S->>S: Add-Type WinForms
     S->>OS: SetHighDpiMode(PerMonitorV2), $Scale = DpiX / 96
@@ -76,10 +76,11 @@ sequenceDiagram
 
 Details that matter:
 
-- **Modern-only target.** The script requires PowerShell 7.7+ and is written for current Windows 11, WSL and
-  Windows Terminal. There is deliberately no compatibility code: no OS check, no STA relaunch (pwsh runs STA by
-  default; starting it with `-MTA` is unsupported), no DPI fallback, no `wsl.exe`/`wt.exe` existence checks
-  (both ship with Windows 11), no `-UseBasicParsing`.
+- **Supported systems.** Windows 10 build 19044+ and Windows 11, PowerShell 7.4+ (the `ProcessStartInfo` constructor
+  with an argument list needs .NET 8), Store version of WSL. `Get-WslProblem` checks the Windows build, that `wsl.exe`
+  exists, and that `wsl --version` succeeds (the WSL built into Windows 10 does not know that option). It runs after
+  startup (warning only) and before every **Create OS** (blocks). There is no Windows PowerShell 5.1 support, no STA
+  relaunch (pwsh runs STA by default; starting it with `-MTA` is unsupported) and no `-UseBasicParsing`.
 - **Settings precedence.** Explicit `-InstallRoot` beats `settings.json`, which beats the default `C:\wsl`. The settings
   file is read with `ConvertFrom-Json -AsHashtable`. An empty or corrupt file falls back to `@{}`.
 - **Splash.** A small borderless window appears about 0.2 s after PowerShell has loaded (about 1 s after the
@@ -474,8 +475,8 @@ closes, because the hour may have rolled over.
 
 ## 13. Terminal launch
 
-`Open-DistroTerminal` runs `wt.exe -w new new-tab --title "<name>" wsl.exe -d <name> --cd ~` (Windows Terminal is
-part of Windows 11). A one-shot 3 s `Timer` then refreshes the WSL list so State shows
+`Open-DistroTerminal` runs `wt.exe -w new new-tab --title "<name>" wsl.exe -d <name> --cd ~`. Windows Terminal is
+optional on Windows 10; without `wt.exe` it starts `wsl.exe -d <name> --cd ~` in a classic console window. A one-shot 3 s `Timer` then refreshes the WSL list so State shows
 *Running*. **Caution:** `wt` treats `;` as its own command separator, so never put `;` into the command passed through it.
 
 ## 14. Settings and the Projects folder
@@ -494,7 +495,8 @@ On success it updates `$script:InstallRoot`, writes `settings.json`, updates the
 
 A cmd/PowerShell hybrid:
 
-1. The cmd part checks that `wsl.ps1` exists next to it and that `pwsh.exe` is on `PATH`.
+1. The cmd part checks that `wsl.ps1` exists next to it and that `pwsh.exe` is on `PATH`; the PowerShell part
+   then requires version 7.4+, because the hidden shortcut would not show that error.
 2. It runs PowerShell 7 on the text after the `#PSSTART` marker line of the same file, split with
    `(?m)^#PSSTART\r?$`. The marker is anchored to the start of a line so that a mention of it in a comment cannot
    match.
@@ -536,7 +538,7 @@ Rules of thumb:
 | Pitfall | Symptom | Handling |
 |---|---|---|
 | VS Code's PowerShell extension analysing as Windows PowerShell 5.1 | red "Unexpected token '?'" on ternaries | false alarm; switch the extension session to PowerShell 7 |
-| `wsl.exe` UTF-16 output | text with NUL characters | `WSL_UTF8=1`, set once at startup |
+| `wsl.exe` UTF-16 output | text with NUL characters | `WSL_UTF8=1`, set once at startup; `Get-WslDistributions` also strips NULs, because the WSL built into Windows 10 ignores the variable |
 | Editing with tools that strip a word plus the line break after it | two statements merged on one line | after bulk edits, parse-check and run a scan |
 | `$Matches` overwritten | wrong values after a nested `-match` | read groups immediately after the match |
 | Imported distros log in as root | no user prompt | by design of `wsl --import`; create users manually |
