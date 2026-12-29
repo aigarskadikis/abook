@@ -16,6 +16,7 @@ if not exist "%WSLGUI_SCRIPT%" (
 where pwsh.exe >nul 2>&1
 if errorlevel 1 (
     echo ERROR: PowerShell 7 - pwsh.exe - not found. Install it with:  winget install Microsoft.PowerShell
+    echo        No winget? Download the MSI from https://github.com/PowerShell/PowerShell/releases
     exit /b 1
 )
 
@@ -26,6 +27,11 @@ endlocal & exit /b %RC%
 
 #PSSTART
 $ErrorActionPreference = 'Stop'
+# the shortcut starts hidden, so a version error from wsl.ps1 would never be seen - check here
+if ($PSVersionTable.PSVersion -lt [version]'7.4') {
+    Write-Host "ERROR: PowerShell 7.4 or newer is required, found $($PSVersionTable.PSVersion). Update it with:  winget upgrade Microsoft.PowerShell"
+    exit 1
+}
 $desktop = [Environment]::GetFolderPath('Desktop')            # honours OneDrive / folder redirection
 $lnkPath = Join-Path $desktop $env:WSLGUI_LNKNAME
 $script  = (Resolve-Path -LiteralPath $env:WSLGUI_SCRIPT).Path

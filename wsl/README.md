@@ -1,6 +1,6 @@
 # WSL2 Image Manager
 
-A Windows 11 desktop tool (PowerShell 7.7) that **downloads official Linux images**, keeps them **offline**, and turns
+A Windows 10 / 11 desktop tool (PowerShell 7) that **downloads official Linux images**, keeps them **offline**, and turns
 them into **ready-to-use WSL2 machines** ("projects") with one click.
 
 Supported: **AlmaLinux, Rocky Linux, Ubuntu, Fedora, Debian**.
@@ -38,8 +38,15 @@ Three steps, three tabs:
 - No shortcut? Run **`create-shortcut.cmd`** in this folder. It creates or repairs the shortcut.
 - Or from a terminal: `pwsh -File .\wsl.ps1`
 
-You need **Windows 11** (current updates) with **WSL installed** and **PowerShell 7.7 or newer**
-(`winget install Microsoft.PowerShell`). Older systems are deliberately not supported.
+You need:
+
+- **Windows 11**, or **Windows 10 21H2 (build 19044) or newer**, with current updates.
+- **PowerShell 7.4 or newer**: `winget install Microsoft.PowerShell`, or the MSI from
+  [its releases page](https://github.com/PowerShell/PowerShell/releases). The Windows PowerShell 5.1 that comes with
+  Windows cannot run this tool.
+- **The Microsoft Store version of WSL.** Windows 10 may still have the older built-in one: run `wsl --update` as
+  administrator. `wsl --version` must print version numbers. The tool checks this and tells you if something is missing.
+- *Optional:* **Windows Terminal**. Without it, shells open in the classic console window.
 
 ## Where things are kept
 

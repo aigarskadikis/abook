@@ -1,4 +1,4 @@
-#Requires -Version 7.7
+#Requires -Version 7.4
 <#
 .SYNOPSIS
     WSL2 Image Manager - a PowerShell 7 WinForms GUI for AlmaLinux / Rocky Linux / Ubuntu / Fedora / Debian WSL images.
@@ -31,8 +31,8 @@
     Passing this parameter overrides the saved folder for that run.
 
 .NOTES
-    Targets Windows 11 (current patch level), PowerShell 7.7+ and current WSL / Windows Terminal only.
-    No backwards-compatibility code for older systems.
+    Runs on Windows 10 (21H2 / build 19044 or newer) and Windows 11 with PowerShell 7.4+ and the Microsoft Store
+    version of WSL ("wsl --update"). Windows Terminal is used when installed, otherwise the classic console window.
 
 .EXAMPLE
     pwsh -File .\wsl.ps1
@@ -593,8 +593,32 @@ function Test-ProjectName([string]$Name, [string[]]$ExistingDistros) {
     }
 }
 
+function Get-WslProblem {
+    # Returns a message when this PC cannot create distributions from .wsl images, or nothing when all is well.
+    # Windows 11 normally passes; Windows 10 may have no WSL, or only the old version built into Windows, which
+    # does not know "--version" and has no systemd support.
+    $build = [Environment]::OSVersion.Version.Build
+    if ($build -lt 19044) {
+        return "Windows build $build is too old. Windows 10 21H2 (build 19044) or newer is required - run Windows Update."
+    }
+    if (-not (Get-Command wsl.exe -CommandType Application -ErrorAction SilentlyContinue)) {
+        return "WSL is not installed. Run this in a terminal opened as administrator, then restart Windows:`n`n    wsl --install --no-distribution`n`n" +
+               "If the wsl command does not exist, install WSL from https://github.com/microsoft/WSL/releases"
+    }
+    $null = & wsl.exe --version 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        return "The Microsoft Store version of WSL is required, but this PC has no WSL or only the old version built into Windows.`n`n" +
+               "Install all Windows updates, then run this in a terminal opened as administrator:`n`n    wsl --update`n`n" +
+               "If that does not help, install WSL from https://github.com/microsoft/WSL/releases"
+    }
+}
+
 function Get-WslDistributions {
-    $raw  = ((& wsl.exe --list --verbose 2>&1) -join "`n").Trim()
+    if (-not (Get-Command wsl.exe -CommandType Application -ErrorAction SilentlyContinue)) {
+        return [pscustomobject]@{ Raw = 'wsl.exe not found - WSL is not installed.'; ExitCode = -1; Items = @() }
+    }
+    # the old WSL built into Windows 10 ignores WSL_UTF8 and prints UTF-16: drop the NUL characters that leaves behind
+    $raw  = ((& wsl.exe --list --verbose 2>&1) -join "`n").Replace("`0", '').Trim()
     $code = $LASTEXITCODE
 
     # install locations come from the registry; "last used" = last write time of the distro's virtual disk,
@@ -632,8 +656,13 @@ function Get-WslDistributions {
 }
 
 function Open-DistroTerminal([string]$Name) {
-    # Starts the distribution (if stopped) and opens a shell in its home directory, in a new Windows Terminal window.
-    Start-Process wt.exe -ArgumentList "-w new new-tab --title `"$Name`" wsl.exe -d $Name --cd ~"
+    # Starts the distribution (if stopped) and opens a shell in its home directory, in a new window:
+    # Windows Terminal when installed (optional on Windows 10), otherwise the classic console.
+    if (Get-Command wt.exe -CommandType Application -ErrorAction SilentlyContinue) {
+        Start-Process wt.exe -ArgumentList "-w new new-tab --title `"$Name`" wsl.exe -d $Name --cd ~"
+    } else {
+        Start-Process wsl.exe -ArgumentList "-d $Name --cd ~"
+    }
     Write-Log "Opened terminal for '$Name'"
     # refresh the list shortly after, so the State column shows it running
     $refreshTimer = [Windows.Forms.Timer]@{ Interval = 3000 }
@@ -1219,6 +1248,8 @@ $lvOffline.MultiSelect = $false
 $btnCreate = New-Button 'Create OS from selected image...' {
     $img = Get-SelectedTag $lvOffline
     if (-not $img) { Show-Message 'Select an offline image first.'; return }
+    $problem = Get-WslProblem            # checked on every click, so WSL can be updated while the window is open
+    if ($problem) { Show-Message $problem 'Warning'; return }
 
     $project = Show-ProjectDialog $img
     if (-not $project) { return }
@@ -1373,6 +1404,8 @@ $form.Add_Shown({
     $form.Activate()
     $timer.Start()
     if (-not $haveCache) { Start-RegistryScan }
+    $problem = Get-WslProblem
+    if ($problem) { Write-Log "WARNING: $problem"; Show-Message $problem 'Warning' }
 })
 $form.Add_FormClosing({
     param($s, $e)
