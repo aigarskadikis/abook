@@ -8,5 +8,5 @@
 # One drive may appear on several lines (several folders -> one drive).
 # Lines starting with # are ignored. Commas inside fields are not supported.
 uuid,source,target_subdir,delete,comment
-690362A20804667A,/home/user/Documents/,,yes,Hitachi HTS541612J9SA00 120GB (NTFS)
-43C74E364C2EC450,/home/user/Pictures/,,yes,FUJITSU MHY2160BH 149GB NTFS
+5016845267F3AC75,/home/user/source/,source,yes,5tb
+275A501273586574,/home/user/Videos/,Videos,yes,2tb
