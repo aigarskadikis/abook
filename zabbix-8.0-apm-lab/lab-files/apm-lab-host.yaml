@@ -1,0 +1,1106 @@
+zabbix_export:
+  version: '8.0'
+  host_groups:
+    - uuid: a571c0d144b14fd4a87a9d9b2aa9fcd6
+      name: Applications
+  hosts:
+    - host: 'APM lab'
+      name: 'APM lab'
+      description: 'Discovery on APM data, explained in extras/apm.md. Every value is a Telemetry query on the ClickHouse data behind the APM menu.'
+      groups:
+        - name: Applications
+      items:
+        - name: 'Raw: 404 paths'
+          type: TELEMETRY_QUERY
+          key: apm.404
+          history: 1h
+          value_type: TEXT
+          time_shift: 30s
+          lookback_limit: 10m
+          granularity: 10m
+          query:
+            signal_type: LOGS
+            columns:
+              - column: LogAttributes
+                attribute_key: url.path
+            aggregated_columns:
+              - alias: count
+            filter:
+              evaltype: AND
+              conditions:
+                - column: LogAttributes
+                  attribute_key: http.response.status_code
+                  value: '404'
+                - column: ServiceName
+                  value: nginx
+          tags:
+            - tag: component
+              value: raw
+        - name: '404 answers in 10 minutes, all paths'
+          type: DEPENDENT
+          key: apm.404.total
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$[*].count.sum()'
+              error_handler: CUSTOM_VALUE
+              error_handler_params: '0'
+          master_item:
+            key: apm.404
+          tags:
+            - tag: component
+              value: '404'
+          triggers:
+            - expression: 'last(/APM lab/apm.404.total)>{$APM.404.MAX}'
+              name: 'Many 404 answers: somebody may be scanning the site'
+              opdata: '{ITEM.LASTVALUE1} in 10 minutes'
+              priority: WARNING
+        - name: 'Raw: backends'
+          type: TELEMETRY_QUERY
+          key: apm.backends
+          history: 1h
+          value_type: TEXT
+          time_shift: 30s
+          lookback_limit: 1m
+          granularity: 1m
+          query:
+            columns:
+              - column: SpanAttributes
+                attribute_key: upstream_address
+            aggregated_columns:
+              - alias: count
+              - function: PERCENTILE
+                column: Duration
+                parameters:
+                  - '95'
+                alias: p95
+            filter:
+              evaltype: AND
+              conditions:
+                - column: ServiceName
+                  value: envoy-proxy
+                - column: SpanAttributes
+                  attribute_key: upstream_address
+                  operator: EXISTS
+                - column: SpanKind
+                  value: Client
+          tags:
+            - tag: component
+              value: raw
+        - name: 'Raw: failed backend requests'
+          type: TELEMETRY_QUERY
+          key: apm.backends.failed
+          history: 1h
+          value_type: TEXT
+          time_shift: 30s
+          lookback_limit: 1m
+          granularity: 1m
+          query:
+            columns:
+              - column: SpanAttributes
+                attribute_key: upstream_address
+            aggregated_columns:
+              - alias: count
+            filter:
+              evaltype: AND
+              conditions:
+                - column: ServiceName
+                  value: envoy-proxy
+                - column: SpanAttributes
+                  attribute_key: error
+                  value: 'true'
+                - column: SpanAttributes
+                  attribute_key: upstream_address
+                  operator: EXISTS
+                - column: SpanKind
+                  value: Client
+          tags:
+            - tag: component
+              value: raw
+        - name: 'Raw: Envoy cluster state'
+          type: TELEMETRY_QUERY
+          key: apm.clusters
+          history: 1h
+          value_type: TEXT
+          time_shift: 30s
+          lookback_limit: 1m
+          granularity: 1m
+          query:
+            signal_type: METRICS
+            metric_point_type: GAUGE
+            columns:
+              - column: MetricName
+              - column: Attributes
+                attribute_key: envoy_cluster_name
+            aggregated_columns:
+              - function: MIN
+                column: Value
+                alias: min
+              - function: MAX
+                column: Value
+                alias: max
+            filter:
+              evaltype: FORMULA
+              formula: 'A or B or C or D'
+              conditions:
+                - column: MetricName
+                  value: envoy_cluster_membership_healthy
+                  formulaid: A
+                - column: MetricName
+                  value: envoy_cluster_membership_total
+                  formulaid: B
+                - column: MetricName
+                  value: envoy_cluster_upstream_cx_active
+                  formulaid: C
+                - column: MetricName
+                  value: envoy_cluster_upstream_rq_active
+                  formulaid: D
+          tags:
+            - tag: component
+              value: raw
+        - name: 'Raw: Envoy cluster requests'
+          type: TELEMETRY_QUERY
+          key: apm.clusters.requests
+          history: 1h
+          value_type: TEXT
+          time_shift: 30s
+          lookback_limit: 1m
+          granularity: 1m
+          query:
+            signal_type: METRICS
+            columns:
+              - column: Attributes
+                attribute_key: envoy_cluster_name
+              - column: Attributes
+                attribute_key: envoy_response_code_class
+            aggregated_columns:
+              - function: MAX
+                column: Value
+                alias: total
+            filter:
+              evaltype: AND
+              conditions:
+                - column: MetricName
+                  value: envoy_cluster_upstream_rq_xx
+          tags:
+            - tag: component
+              value: raw
+        - name: 'Raw: Envoy counters'
+          type: TELEMETRY_QUERY
+          key: apm.counters
+          history: 1h
+          value_type: TEXT
+          time_shift: 30s
+          lookback_limit: 1m
+          granularity: 1m
+          query:
+            signal_type: METRICS
+            columns:
+              - column: MetricName
+              - column: Attributes
+                attribute_key: envoy_cluster_name
+              - column: Attributes
+                attribute_key: envoy_http_conn_manager_prefix
+              - column: Attributes
+                attribute_key: envoy_listener_address
+            aggregated_columns:
+              - function: MAX
+                column: Value
+                alias: total
+            filter:
+              evaltype: AND
+              conditions:
+                - column: MetricName
+                  value: envoy_
+                  operator: LIKE
+                - column: ServiceName
+                  value: envoy-proxy
+          tags:
+            - tag: component
+              value: raw
+        - name: 'Raw: failure types'
+          type: TELEMETRY_QUERY
+          key: apm.flags
+          history: 1h
+          value_type: TEXT
+          time_shift: 30s
+          lookback_limit: 10m
+          granularity: 10m
+          query:
+            columns:
+              - column: SpanAttributes
+                attribute_key: response_flags
+            aggregated_columns:
+              - alias: count
+            filter:
+              evaltype: AND
+              conditions:
+                - column: ServiceName
+                  value: envoy-proxy
+                - column: SpanAttributes
+                  attribute_key: response_flags
+                  value: '-'
+                  operator: NOT_EQUAL
+                - column: SpanKind
+                  value: Server
+          tags:
+            - tag: component
+              value: raw
+        - name: 'Raw: Zabbix pages'
+          type: TELEMETRY_QUERY
+          key: apm.pages
+          history: 1h
+          value_type: TEXT
+          time_shift: 30s
+          lookback_limit: 1m
+          granularity: 1m
+          query:
+            signal_type: LOGS
+            columns:
+              - column: LogAttributes
+                attribute_key: zabbix.action
+            aggregated_columns:
+              - alias: count
+              - function: MAX
+                column: SeverityNumber
+                alias: worst
+            filter:
+              evaltype: AND
+              conditions:
+                - column: LogAttributes
+                  attribute_key: zabbix.action
+                  operator: EXISTS
+                - column: ServiceName
+                  value: nginx
+          tags:
+            - tag: component
+              value: raw
+        - name: 'Raw: services'
+          type: TELEMETRY_QUERY
+          key: apm.services
+          history: 1h
+          value_type: TEXT
+          time_shift: 30s
+          lookback_limit: 1m
+          granularity: 1m
+          query:
+            signal_type: LOGS
+            columns:
+              - column: ServiceName
+            aggregated_columns:
+              - alias: count
+              - function: MAX
+                column: SeverityNumber
+                alias: worst
+            filter:
+              evaltype: AND
+              conditions:
+                - column: ServiceName
+                  value: ''
+                  operator: NOT_EQUAL
+          tags:
+            - tag: component
+              value: raw
+        - name: 'Raw: URLs'
+          type: TELEMETRY_QUERY
+          key: apm.urls
+          history: 1h
+          value_type: TEXT
+          time_shift: 30s
+          lookback_limit: 1m
+          granularity: 1m
+          query:
+            columns:
+              - column: SpanAttributes
+                attribute_key: http.url
+            aggregated_columns:
+              - alias: count
+              - function: PERCENTILE
+                column: Duration
+                parameters:
+                  - '50'
+                alias: p50
+              - function: PERCENTILE
+                column: Duration
+                parameters:
+                  - '95'
+                alias: p95
+            filter:
+              evaltype: AND
+              conditions:
+                - column: ServiceName
+                  value: envoy-proxy
+                - column: SpanAttributes
+                  attribute_key: http.status_code
+                  value: '200'
+                - column: SpanKind
+                  value: Server
+          tags:
+            - tag: component
+              value: raw
+      discovery_rules:
+        - name: '8. Odd paths (404)'
+          type: TELEMETRY_QUERY
+          key: apm.404.lld
+          time_shift: 30s
+          lookback_limit: 1h
+          granularity: 1h
+          query:
+            signal_type: LOGS
+            columns:
+              - column: LogAttributes
+                attribute_key: url.path
+            aggregated_columns:
+              - alias: count
+            filter:
+              evaltype: AND
+              conditions:
+                - column: LogAttributes
+                  attribute_key: http.response.status_code
+                  value: '404'
+                - column: ServiceName
+                  value: nginx
+          filter:
+            evaltype: AND
+            conditions:
+              - macro: '{#COUNT}'
+                value: '^([3-9]|\d{2,})$'
+              - macro: '{#PATH}'
+                value: '^[^''"]+$'
+          lifetime: 1d
+          enabled_lifetime_type: DISABLE_NEVER
+          item_prototypes:
+            - name: '404 on {#PATH}: in 10 minutes'
+              type: DEPENDENT
+              key: 'apm.404.path[{#PATH}]'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@[''LogAttributes.url.path''] == ''{#PATH}'')][''count''].first()'
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '0'
+              master_item:
+                key: apm.404
+              tags:
+                - tag: component
+                  value: '404'
+          lld_macro_paths:
+            - lld_macro: '{#COUNT}'
+              path: '$[''count'']'
+            - lld_macro: '{#PATH}'
+              path: '$[''LogAttributes.url.path'']'
+        - name: '4. Backends'
+          type: TELEMETRY_QUERY
+          key: apm.backends.lld
+          time_shift: 30s
+          lookback_limit: 1h
+          granularity: 1h
+          query:
+            columns:
+              - column: SpanAttributes
+                attribute_key: upstream_address
+            aggregated_columns:
+              - alias: count
+              - function: PERCENTILE
+                column: Duration
+                parameters:
+                  - '95'
+                alias: p95
+            filter:
+              evaltype: AND
+              conditions:
+                - column: ServiceName
+                  value: envoy-proxy
+                - column: SpanAttributes
+                  attribute_key: upstream_address
+                  operator: EXISTS
+                - column: SpanKind
+                  value: Client
+          filter:
+            evaltype: AND
+            conditions:
+              - macro: '{#BACKEND}'
+                value: .+
+          lifetime: 1d
+          enabled_lifetime_type: DISABLE_NEVER
+          item_prototypes:
+            - name: 'Backend {#BACKEND}: requests per minute'
+              type: DEPENDENT
+              key: 'apm.backend.count[{#BACKEND}]'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@[''SpanAttributes.upstream_address''] == ''{#BACKEND}'')][''count''].first()'
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '0'
+              master_item:
+                key: apm.backends
+              tags:
+                - tag: component
+                  value: backend
+            - name: 'Backend {#BACKEND}: failed or aborted requests per minute'
+              type: DEPENDENT
+              key: 'apm.backend.failed[{#BACKEND}]'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@[''SpanAttributes.upstream_address''] == ''{#BACKEND}'')][''count''].first()'
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '0'
+              master_item:
+                key: apm.backends.failed
+              tags:
+                - tag: component
+                  value: backend
+              trigger_prototypes:
+                - expression: 'sum(/APM lab/apm.backend.failed[{#BACKEND}],5m)>=20'
+                  name: 'Backend {#BACKEND}: many failed or aborted requests'
+                  opdata: '{ITEM.LASTVALUE1}/min'
+                  priority: WARNING
+            - name: 'Backend {#BACKEND}: response time p95'
+              type: DEPENDENT
+              key: 'apm.backend.p95[{#BACKEND}]'
+              value_type: FLOAT
+              units: s
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@[''SpanAttributes.upstream_address''] == ''{#BACKEND}'')][''p95''].first()'
+                  error_handler: DISCARD_VALUE
+                - type: MULTIPLIER
+                  parameters:
+                    - '1.0E-9'
+              master_item:
+                key: apm.backends
+              tags:
+                - tag: component
+                  value: backend
+          lld_macro_paths:
+            - lld_macro: '{#BACKEND}'
+              path: '$[''SpanAttributes.upstream_address'']'
+        - name: '5. Envoy clusters'
+          type: TELEMETRY_QUERY
+          key: apm.clusters.lld
+          time_shift: 30s
+          lookback_limit: 1h
+          granularity: 1h
+          query:
+            signal_type: METRICS
+            metric_point_type: GAUGE
+            columns:
+              - column: Attributes
+                attribute_key: envoy_cluster_name
+            aggregated_columns:
+              - alias: count
+            filter:
+              evaltype: AND
+              conditions:
+                - column: MetricName
+                  value: envoy_cluster_membership_total
+          lifetime: 1d
+          enabled_lifetime_type: DISABLE_NEVER
+          item_prototypes:
+            - name: 'Cluster {#CLUSTER}: successful requests per minute'
+              type: DEPENDENT
+              key: 'apm.cluster.2xx[{#CLUSTER}]'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@[''Attributes.envoy_cluster_name''] == ''{#CLUSTER}'' && @[''Attributes.envoy_response_code_class''] == ''2'')][''total''].first()'
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '0'
+                - type: SIMPLE_CHANGE
+              master_item:
+                key: apm.clusters.requests
+              tags:
+                - tag: component
+                  value: cluster
+            - name: 'Cluster {#CLUSTER}: server errors per minute'
+              type: DEPENDENT
+              key: 'apm.cluster.5xx[{#CLUSTER}]'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@[''Attributes.envoy_cluster_name''] == ''{#CLUSTER}'' && @[''Attributes.envoy_response_code_class''] == ''5'')][''total''].first()'
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '0'
+                - type: SIMPLE_CHANGE
+              master_item:
+                key: apm.clusters.requests
+              tags:
+                - tag: component
+                  value: cluster
+              trigger_prototypes:
+                - expression: 'last(/APM lab/apm.cluster.5xx[{#CLUSTER}])>0'
+                  name: 'Cluster {#CLUSTER}: server errors'
+                  opdata: '{ITEM.LASTVALUE1}/min'
+                  priority: AVERAGE
+            - name: 'Cluster {#CLUSTER}: requests in progress'
+              type: DEPENDENT
+              key: 'apm.cluster.active[{#CLUSTER}]'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@[''Attributes.envoy_cluster_name''] == ''{#CLUSTER}'' && @[''MetricName''] == ''envoy_cluster_upstream_rq_active'')][''max''].first()'
+                  error_handler: DISCARD_VALUE
+              master_item:
+                key: apm.clusters
+              tags:
+                - tag: component
+                  value: cluster
+            - name: 'Cluster {#CLUSTER}: open connections'
+              type: DEPENDENT
+              key: 'apm.cluster.connections[{#CLUSTER}]'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@[''Attributes.envoy_cluster_name''] == ''{#CLUSTER}'' && @[''MetricName''] == ''envoy_cluster_upstream_cx_active'')][''max''].first()'
+                  error_handler: DISCARD_VALUE
+              master_item:
+                key: apm.clusters
+              tags:
+                - tag: component
+                  value: cluster
+            - name: 'Cluster {#CLUSTER}: healthy backends'
+              type: DEPENDENT
+              key: 'apm.cluster.healthy[{#CLUSTER}]'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@[''Attributes.envoy_cluster_name''] == ''{#CLUSTER}'' && @[''MetricName''] == ''envoy_cluster_membership_healthy'')][''min''].first()'
+                  error_handler: DISCARD_VALUE
+              master_item:
+                key: apm.clusters
+              tags:
+                - tag: component
+                  value: cluster
+            - name: 'Cluster {#CLUSTER}: all backends'
+              type: DEPENDENT
+              key: 'apm.cluster.total[{#CLUSTER}]'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@[''Attributes.envoy_cluster_name''] == ''{#CLUSTER}'' && @[''MetricName''] == ''envoy_cluster_membership_total'')][''max''].first()'
+                  error_handler: DISCARD_VALUE
+              master_item:
+                key: apm.clusters
+              tags:
+                - tag: component
+                  value: cluster
+          trigger_prototypes:
+            - expression: 'last(/APM lab/apm.cluster.healthy[{#CLUSTER}])<last(/APM lab/apm.cluster.total[{#CLUSTER}])'
+              name: 'Cluster {#CLUSTER}: a backend is unhealthy'
+              opdata: '{ITEM.LASTVALUE1} of {ITEM.LASTVALUE2}'
+              priority: HIGH
+          lld_macro_paths:
+            - lld_macro: '{#CLUSTER}'
+              path: '$[''Attributes.envoy_cluster_name'']'
+        - name: '6. Bad counters'
+          type: TELEMETRY_QUERY
+          key: apm.counters.lld
+          time_shift: 30s
+          lookback_limit: 5m
+          granularity: 5m
+          query:
+            signal_type: METRICS
+            columns:
+              - column: MetricName
+              - column: Attributes
+                attribute_key: envoy_cluster_name
+              - column: Attributes
+                attribute_key: envoy_http_conn_manager_prefix
+              - column: Attributes
+                attribute_key: envoy_listener_address
+            aggregated_columns:
+              - function: MAX
+                column: Value
+                alias: total
+            filter:
+              evaltype: AND
+              conditions:
+                - column: MetricName
+                  value: envoy_
+                  operator: LIKE
+                - column: ServiceName
+                  value: envoy-proxy
+          filter:
+            evaltype: AND
+            conditions:
+              - macro: '{#METRIC}'
+                value: '{$APM.COUNTER.MATCHES}'
+              - macro: '{#METRIC}'
+                value: '{$APM.COUNTER.NOT_MATCHES}'
+                operator: NOT_MATCHES_REGEX
+          lifetime: 1d
+          enabled_lifetime_type: DISABLE_NEVER
+          item_prototypes:
+            - name: 'Counter {#METRIC} {#CLUSTER}{#PREFIX} {#LISTENER}: events per minute'
+              type: DEPENDENT
+              key: 'apm.counter[{#METRIC},{#CLUSTER},{#PREFIX},{#LISTENER}]'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@[''MetricName''] == ''{#METRIC}'' && @[''Attributes.envoy_cluster_name''] == ''{#CLUSTER}'' && @[''Attributes.envoy_http_conn_manager_prefix''] == ''{#PREFIX}'' && @[''Attributes.envoy_listener_address''] == ''{#LISTENER}'')][''total''].first()'
+                  error_handler: DISCARD_VALUE
+                - type: SIMPLE_CHANGE
+              master_item:
+                key: apm.counters
+              tags:
+                - tag: component
+                  value: counter
+              trigger_prototypes:
+                - expression: 'last(/APM lab/apm.counter[{#METRIC},{#CLUSTER},{#PREFIX},{#LISTENER}])>0'
+                  name: 'Counter should be 0: {#METRIC} {#CLUSTER}{#PREFIX} {#LISTENER}'
+                  opdata: '{ITEM.LASTVALUE1}/min'
+                  priority: WARNING
+          lld_macro_paths:
+            - lld_macro: '{#CLUSTER}'
+              path: '$[''Attributes.envoy_cluster_name'']'
+            - lld_macro: '{#LISTENER}'
+              path: '$[''Attributes.envoy_listener_address'']'
+            - lld_macro: '{#METRIC}'
+              path: '$[''MetricName'']'
+            - lld_macro: '{#PREFIX}'
+              path: '$[''Attributes.envoy_http_conn_manager_prefix'']'
+        - name: '3. Failure types'
+          type: TELEMETRY_QUERY
+          key: apm.flags.lld
+          time_shift: 30s
+          lookback_limit: 1h
+          granularity: 1h
+          query:
+            columns:
+              - column: SpanAttributes
+                attribute_key: response_flags
+            aggregated_columns:
+              - alias: count
+            filter:
+              evaltype: AND
+              conditions:
+                - column: ServiceName
+                  value: envoy-proxy
+                - column: SpanAttributes
+                  attribute_key: response_flags
+                  value: '-'
+                  operator: NOT_EQUAL
+                - column: SpanKind
+                  value: Server
+          filter:
+            evaltype: AND
+            conditions:
+              - macro: '{#FLAG}'
+                value: '^-?$'
+                operator: NOT_MATCHES_REGEX
+          lifetime: 1d
+          enabled_lifetime_type: DISABLE_NEVER
+          item_prototypes:
+            - name: 'Failure {#FLAG}: requests in 10 minutes'
+              type: DEPENDENT
+              key: 'apm.flag.count[{#FLAG}]'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@[''SpanAttributes.response_flags''] == ''{#FLAG}'')][''count''].first()'
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '0'
+              master_item:
+                key: apm.flags
+              tags:
+                - tag: component
+                  value: failure
+              trigger_prototypes:
+                - expression: 'last(/APM lab/apm.flag.count[{#FLAG}])>0'
+                  name: 'Envoy reports failure type {#FLAG}'
+                  opdata: '{ITEM.LASTVALUE1} in 10 minutes'
+                  priority: HIGH
+                  description: 'UF = backend unreachable, UT = backend too slow, UH = no healthy backend, NR = no route, UO = circuit breaker, DC or DR = the user closed the page (HTTP/1.1 or HTTP/2)'
+          lld_macro_paths:
+            - lld_macro: '{#FLAG}'
+              path: '$[''SpanAttributes.response_flags'']'
+          overrides:
+            - name: 'DC and DR are only a user who left'
+              step: '1'
+              filter:
+                evaltype: AND
+                conditions:
+                  - macro: '{#FLAG}'
+                    value: ^(DC|DR)$
+              operations:
+                - operationobject: TRIGGER_PROTOTYPE
+                  operator: LIKE
+                  value: 'Envoy reports'
+                  severity: INFO
+        - name: 'Operations of {#SERVICE}'
+          type: TELEMETRY_QUERY
+          key: 'apm.operations.lld[{#SERVICE}]'
+          time_shift: 30s
+          lookback_limit: 1h
+          granularity: 1h
+          query:
+            columns:
+              - column: SpanName
+            aggregated_columns:
+              - alias: count
+            filter:
+              evaltype: AND
+              conditions:
+                - column: ServiceName
+                  value: '{#SERVICE}'
+          lifetime: 1d
+          enabled_lifetime_type: DISABLE_NEVER
+          item_prototypes:
+            - name: '{#SERVICE}: {#OPERATION}: calls per minute'
+              type: TELEMETRY_QUERY
+              key: 'apm.operation.count[{#SERVICE},{#OPERATION}]'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[0].count'
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '0'
+              time_shift: 30s
+              lookback_limit: 1m
+              granularity: 1m
+              query:
+                columns:
+                  - column: ServiceName
+                aggregated_columns:
+                  - alias: count
+                filter:
+                  evaltype: AND
+                  conditions:
+                    - column: ServiceName
+                      value: '{#SERVICE}'
+                    - column: SpanName
+                      value: '{#OPERATION}'
+              tags:
+                - tag: component
+                  value: operation
+            - name: '{#SERVICE}: {#OPERATION}: response time p95'
+              type: TELEMETRY_QUERY
+              key: 'apm.operation.p95[{#SERVICE},{#OPERATION}]'
+              value_type: FLOAT
+              units: s
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[0].p95'
+                  error_handler: DISCARD_VALUE
+                - type: MULTIPLIER
+                  parameters:
+                    - '1.0E-9'
+              time_shift: 30s
+              lookback_limit: 1m
+              granularity: 1m
+              query:
+                columns:
+                  - column: ServiceName
+                aggregated_columns:
+                  - function: PERCENTILE
+                    column: Duration
+                    parameters:
+                      - '95'
+                    alias: p95
+                filter:
+                  evaltype: AND
+                  conditions:
+                    - column: ServiceName
+                      value: '{#SERVICE}'
+                    - column: SpanName
+                      value: '{#OPERATION}'
+              tags:
+                - tag: component
+                  value: operation
+          parent_discovery_rule:
+            key: apm.traced.lld
+          lld_macro_paths:
+            - lld_macro: '{#OPERATION}'
+              path: '$[''SpanName'']'
+        - name: '1. Zabbix pages'
+          type: TELEMETRY_QUERY
+          key: apm.pages.lld
+          time_shift: 30s
+          lookback_limit: 1h
+          granularity: 1h
+          query:
+            signal_type: LOGS
+            columns:
+              - column: LogAttributes
+                attribute_key: zabbix.action
+            aggregated_columns:
+              - alias: count
+              - function: MAX
+                column: SeverityNumber
+                alias: worst
+            filter:
+              evaltype: AND
+              conditions:
+                - column: LogAttributes
+                  attribute_key: zabbix.action
+                  operator: EXISTS
+                - column: ServiceName
+                  value: nginx
+          lifetime: 1d
+          enabled_lifetime_type: DISABLE_NEVER
+          item_prototypes:
+            - name: 'Page {#ACTION}: hits per minute'
+              type: DEPENDENT
+              key: 'apm.page.hits[{#ACTION}]'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@[''LogAttributes.zabbix.action''] == ''{#ACTION}'')][''count''].first()'
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '0'
+              master_item:
+                key: apm.pages
+              tags:
+                - tag: component
+                  value: page
+            - name: 'Page {#ACTION}: worst severity'
+              type: DEPENDENT
+              key: 'apm.page.worst[{#ACTION}]'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@[''LogAttributes.zabbix.action''] == ''{#ACTION}'')][''worst''].first()'
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '0'
+              master_item:
+                key: apm.pages
+              tags:
+                - tag: component
+                  value: page
+              trigger_prototypes:
+                - expression: 'last(/APM lab/apm.page.worst[{#ACTION}])>=17'
+                  name: 'Page {#ACTION} answers with a server error'
+                  priority: AVERAGE
+          lld_macro_paths:
+            - lld_macro: '{#ACTION}'
+              path: '$[''LogAttributes.zabbix.action'']'
+        - name: '7. Services'
+          type: TELEMETRY_QUERY
+          key: apm.services.lld
+          time_shift: 30s
+          lookback_limit: 1d
+          granularity: 1d
+          query:
+            signal_type: LOGS
+            columns:
+              - column: ServiceName
+            aggregated_columns:
+              - alias: count
+              - function: MAX
+                column: SeverityNumber
+                alias: worst
+            filter:
+              evaltype: AND
+              conditions:
+                - column: ServiceName
+                  value: ''
+                  operator: NOT_EQUAL
+          filter:
+            evaltype: AND
+            conditions:
+              - macro: '{#SERVICE}'
+                value: '{$APM.SERVICE.NOT_MATCHES}'
+                operator: NOT_MATCHES_REGEX
+          lifetime: 1d
+          enabled_lifetime_type: DISABLE_NEVER
+          item_prototypes:
+            - name: 'Service {#SERVICE}: log records per minute'
+              type: DEPENDENT
+              key: 'apm.service.count[{#SERVICE}]'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@[''ServiceName''] == ''{#SERVICE}'')][''count''].first()'
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '0'
+              master_item:
+                key: apm.services
+              tags:
+                - tag: component
+                  value: service
+              trigger_prototypes:
+                - expression: 'sum(/APM lab/apm.service.count[{#SERVICE}],{$APM.SILENT.TIME:"{#SERVICE}"})=0 and count(/APM lab/apm.service.count[{#SERVICE}],{$APM.SILENT.TIME:"{#SERVICE}"})>=50'
+                  name: 'Service {#SERVICE} went silent'
+                  priority: WARNING
+                  description: 'No log records at all. nginx and envoy-proxy are also silent when nobody uses the frontend'
+            - name: 'Service {#SERVICE}: worst severity'
+              type: DEPENDENT
+              key: 'apm.service.worst[{#SERVICE}]'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@[''ServiceName''] == ''{#SERVICE}'')][''worst''].first()'
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '0'
+              master_item:
+                key: apm.services
+              tags:
+                - tag: component
+                  value: service
+              trigger_prototypes:
+                - expression: 'last(/APM lab/apm.service.worst[{#SERVICE}])>=17'
+                  name: 'Service {#SERVICE} logs errors'
+                  opdata: 'severity number {ITEM.LASTVALUE1}'
+                  priority: INFO
+                  description: 'Information only: Envoy also logs a request as an error when the user closes the page'
+          lld_macro_paths:
+            - lld_macro: '{#SERVICE}'
+              path: '$[''ServiceName'']'
+        - name: '9. Traced services and their operations'
+          type: TELEMETRY_QUERY
+          key: apm.traced.lld
+          time_shift: 30s
+          lookback_limit: 1h
+          granularity: 1h
+          query:
+            columns:
+              - column: ServiceName
+            aggregated_columns:
+              - alias: count
+            filter:
+              evaltype: AND
+              conditions:
+                - column: ServiceName
+                  value: ''
+                  operator: NOT_EQUAL
+          filter:
+            evaltype: AND
+            conditions:
+              - macro: '{#SERVICE}'
+                value: '{$APM.SERVICE.NOT_MATCHES}'
+                operator: NOT_MATCHES_REGEX
+          lifetime: 1d
+          enabled_lifetime_type: DISABLE_NEVER
+          lld_macro_paths:
+            - lld_macro: '{#SERVICE}'
+              path: '$[''ServiceName'']'
+        - name: '2. URLs'
+          type: TELEMETRY_QUERY
+          key: apm.urls.lld
+          time_shift: 30s
+          lookback_limit: 1h
+          granularity: 1h
+          query:
+            columns:
+              - column: SpanAttributes
+                attribute_key: http.url
+            aggregated_columns:
+              - alias: count
+              - function: PERCENTILE
+                column: Duration
+                parameters:
+                  - '50'
+                alias: p50
+              - function: PERCENTILE
+                column: Duration
+                parameters:
+                  - '95'
+                alias: p95
+            filter:
+              evaltype: AND
+              conditions:
+                - column: ServiceName
+                  value: envoy-proxy
+                - column: SpanAttributes
+                  attribute_key: http.status_code
+                  value: '200'
+                - column: SpanKind
+                  value: Server
+          filter:
+            evaltype: AND
+            conditions:
+              - macro: '{#URL}'
+                value: '{$APM.URL.MATCHES}'
+          lifetime: 1d
+          enabled_lifetime_type: DISABLE_NEVER
+          item_prototypes:
+            - name: 'URL {#URL}: requests per minute'
+              type: DEPENDENT
+              key: 'apm.url.count[{#URL}]'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@[''SpanAttributes.http.url''] == ''{#URL}'')][''count''].first()'
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '0'
+              master_item:
+                key: apm.urls
+              tags:
+                - tag: component
+                  value: url
+            - name: 'URL {#URL}: response time p50'
+              type: DEPENDENT
+              key: 'apm.url.p50[{#URL}]'
+              value_type: FLOAT
+              units: s
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@[''SpanAttributes.http.url''] == ''{#URL}'')][''p50''].first()'
+                  error_handler: DISCARD_VALUE
+                - type: MULTIPLIER
+                  parameters:
+                    - '1.0E-9'
+              master_item:
+                key: apm.urls
+              tags:
+                - tag: component
+                  value: url
+            - name: 'URL {#URL}: response time p95'
+              type: DEPENDENT
+              key: 'apm.url.p95[{#URL}]'
+              value_type: FLOAT
+              units: s
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@[''SpanAttributes.http.url''] == ''{#URL}'')][''p95''].first()'
+                  error_handler: DISCARD_VALUE
+                - type: MULTIPLIER
+                  parameters:
+                    - '1.0E-9'
+              master_item:
+                key: apm.urls
+              tags:
+                - tag: component
+                  value: url
+              trigger_prototypes:
+                - expression: 'min(/APM lab/apm.url.p95[{#URL}],5m)>{$APM.P95.MAX} and count(/APM lab/apm.url.p95[{#URL}],5m)>=3'
+                  name: 'URL {#URL} is slow'
+                  opdata: 'p95: {ITEM.LASTVALUE1}'
+                  priority: WARNING
+          lld_macro_paths:
+            - lld_macro: '{#URL}'
+              path: '$[''SpanAttributes.http.url'']'
+      tags:
+        - tag: scope
+          value: apm
+      macros:
+        - macro: '{$APM.404.MAX}'
+          value: '30'
+          description: 'More 404 answers than this in 10 minutes look like a scan'
+        - macro: '{$APM.COUNTER.MATCHES}'
+          value: timeout|overflow|fail|reset|reject|panic|eject|error|too_large|no_route
+          description: 'Envoy counters that should stay at 0'
+        - macro: '{$APM.COUNTER.NOT_MATCHES}'
+          value: idle_timeout|delayed_close|downstream_rq_rx_reset|envoy_http2_rx_reset|_admin_
+          description: 'Normal events: idle connections, closed browser tabs'
+        - macro: '{$APM.P95.MAX}'
+          value: '2'
+          description: 'Slow response, p95 in seconds'
+        - macro: '{$APM.SERVICE.NOT_MATCHES}'
+          value: ^envoy-test$
+          description: 'Services to ignore'
+        - macro: '{$APM.SILENT.TIME}'
+          value: 1h
+          description: 'A service without logs for this long is silent. Override per service with a context'
+        - macro: '{$APM.SILENT.TIME:"postgresql"}'
+          value: 6h
+          description: 'An idle PostgreSQL logs very little'
+        - macro: '{$APM.URL.MATCHES}'
+          value: '^https?://(localhost|127\.0\.0\.1)(:\d+)?/[^''\"]*$'
+          description: 'Only these sites are discovered. A request can carry any faked host name'
