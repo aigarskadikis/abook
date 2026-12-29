@@ -1,0 +1,657 @@
+# Zabbix 8.0 stack: TimescaleDB/PostgreSQL 18, ClickHouse, Zabbix server, Zabbix proxy (APM), Zabbix web,
+# Envoy in front of the web NGINX, OTel Collector
+# For Docker Engine with the Compose plugin ("docker compose", v2.23 or newer) in Ubuntu on WSL2.
+# Follow the guide (README.md) first: the network, folders, .env and the database must exist before "up".
+# The Zabbix version and the passwords come from the file .env in the same folder.
+
+name: zabbix
+
+services:
+
+  # ---------------------------------------------------------------- PostgreSQL 18 + TimescaleDB
+  pg18ts:
+    image: docker.io/timescale/timescaledb:2.25.2-pg18
+    container_name: pg18ts
+    hostname: pg18ts
+    environment:
+      POSTGRES_DB: dummy_db
+      POSTGRES_PASSWORD: ${PG_SUPERUSER_PASSWORD:?set PG_SUPERUSER_PASSWORD in .env}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    ports:
+      - '7418:5432'
+    networks:
+      podnet:
+        ipv4_address: 10.88.74.18
+    volumes:
+      # PGDATA lives in .../pgdata, PostgreSQL json logs in .../log (read by otelcol)
+      - '${HOME}/postgresql/18:/var/lib/postgresql/data'
+    shm_size: 1g                 # /dev/shm for parallel query workers (Docker default 64 MB is too small)
+    healthcheck:
+      test: ['CMD', 'pg_isready', '--host', '127.0.0.1', '--username', 'postgres', '--quiet']
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    restart: unless-stopped
+    stop_signal: SIGINT          # "fast" shutdown
+    stop_grace_period: 60s
+    tty: true
+
+  # ---------------------------------------------------------------- ClickHouse (OpenTelemetry data)
+  clickhouse:
+    image: docker.io/clickhouse/clickhouse-server:26.8.33.10
+    container_name: clickhouse
+    environment:
+      CLICKHOUSE_DB: zabbix
+      CLICKHOUSE_USER: zabbix
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: '1'
+      CLICKHOUSE_PASSWORD: ${CH_PASSWORD:?set CH_PASSWORD in .env}
+    ports:
+      - '0.0.0.0:8123:8123/tcp'   # HTTP, /play web console
+      - '0.0.0.0:9000:9000/tcp'   # native protocol (clickhouse-client)
+    networks:
+      podnet:
+        ipv4_address: 10.88.2.4
+    cap_add: [SYS_NICE, NET_ADMIN, IPC_LOCK]
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    volumes:
+      - '${HOME}/clickhouse_data:/var/lib/clickhouse'
+    configs:
+      - source: ch_low_disk_writes
+        target: /etc/clickhouse-server/config.d/low-disk-writes.xml
+      - source: ch_docker_related_config          # replaces the image's file: IPv4 only
+        target: /etc/clickhouse-server/config.d/docker_related_config.xml
+      - source: ch_idle_cpu
+        target: /etc/clickhouse-server/config.d/idle-cpu.xml
+      - source: ch_idle_cpu_users
+        target: /etc/clickhouse-server/users.d/idle-cpu-users.xml
+      - source: ch_low_memory                     # lab: WSL2 default ~8 GB RAM
+        target: /etc/clickhouse-server/config.d/low-memory.xml
+    healthcheck:
+      test: ['CMD', 'wget', '--quiet', '--output-document', '/dev/null', 'http://127.0.0.1:8123/ping']
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    restart: unless-stopped
+    stop_grace_period: 60s
+    tty: true
+
+  # ---------------------------------------------------------------- Zabbix server
+  z00pg:
+    image: docker.io/zabbix/zabbix-server-pgsql:${ZABBIX_VERSION:?set ZABBIX_VERSION in .env}-alpine
+    container_name: z00pg
+    depends_on:
+      pg18ts: { condition: service_healthy }
+    environment:
+      ZBX_DEBUGLEVEL: '3'
+      DB_SERVER_HOST: '10.88.74.18'
+      DB_SERVER_PORT: '5432'
+      POSTGRES_DB: 'zabbixDB'
+      POSTGRES_USER: 'zabbix'
+      POSTGRES_PASSWORD: ${ZBX_DB_PASSWORD:?set ZBX_DB_PASSWORD in .env}
+      TZ: ${LAB_TIMEZONE:-UTC}
+
+      ZBX_NODEADDRESS: '127.0.0.1:30051'
+      ZBX_HANODENAME: 'zabbix-lab'
+
+      ZBX_CACHESIZE: '256M'
+      ZBX_VALUECACHESIZE: '512M'
+      ZBX_HISTORYINDEXCACHESIZE: '40M'
+      ZBX_TRENDCACHESIZE: '40M'
+      ZBX_CACHEUPDATEFREQUENCY: '3'
+      ZBX_MAXHOUSEKEEPERDELETE: '500000'
+
+      ZBX_STARTAGENTPOLLERS: '1'
+      ZBX_STARTALERTERS: '1'
+      ZBX_STARTBROWSERPOLLERS: '0'
+      ZBX_STARTDBSYNCERS: '1'
+      ZBX_STARTDISCOVERERS: '1'
+      ZBX_STARTODBCPOLLERS: '0'
+      ZBX_STARTIPMIPOLLERS: '0'
+      ZBX_STARTHISTORYPOLLERS: '1'
+      ZBX_STARTHTTPAGENTPOLLERS: '1'
+      ZBX_STARTHTTPPOLLERS: '1'
+      ZBX_STARTLLDPROCESSORS: '1'
+      ZBX_STARTPOLLERS: '1'
+      ZBX_STARTJAVAPOLLERS: '0'
+      ZBX_STARTPOLLERSUNREACHABLE: '1'
+      ZBX_STARTPREPROCESSORS: '1'
+      ZBX_STARTPROXYPOLLERS: '1'
+      ZBX_STARTSNMPPOLLERS: '1'
+      ZBX_STARTTRAPPERS: '2'
+      ZBX_STARTPINGERS: '1'
+    ports:
+      - '30051:10051'
+    networks:
+      podnet:
+        ipv4_address: 10.88.2.100
+    restart: unless-stopped
+    tty: true
+
+  # ---------------------------------------------------------------- Zabbix web (nginx + php-fpm)
+  z00web:
+    image: docker.io/zabbix/zabbix-web-nginx-pgsql:${ZABBIX_VERSION:?set ZABBIX_VERSION in .env}-alpine
+    container_name: z00web
+    depends_on:
+      pg18ts: { condition: service_healthy }
+      z00pg: { condition: service_started }
+    environment:
+      DB_SERVER_HOST: '10.88.74.18'
+      DB_SERVER_PORT: '5432'
+      POSTGRES_DB: 'zabbixDB'
+      POSTGRES_USER: 'zabbix'
+      POSTGRES_PASSWORD: ${ZBX_DB_PASSWORD}
+      DB_SERVER_SCHEMA: 'public'
+
+      # overrides the HA node address 127.0.0.1:30051 stored in the DB
+      ZBX_SERVER_HOST: '10.88.2.100'
+      ZBX_SERVER_PORT: '10051'
+      ZBX_SERVER_NAME: 'Zabbix lab'
+
+      PHP_TZ: ${LAB_TIMEZONE:-UTC}
+
+      ZBX_MAXEXECUTIONTIME: '300'
+      ZBX_MEMORYLIMIT: '128M'
+      ZBX_POSTMAXSIZE: '16M'
+      ZBX_UPLOADMAXFILESIZE: '2M'
+      ZBX_MAXINPUTTIME: '300'
+
+      # requests through Envoy: log the real client (X-Forwarded-For), not Envoy's address
+      WEB_REAL_IP_FROM: '10.88.2.81'
+      WEB_REAL_IP_HEADER: 'X-Forwarded-For'
+    volumes:
+      # ssl.crt + ssl.key + dhparam.pem: all three are required to enable the 8443 vhost
+      - ./ssl:/etc/ssl/nginx:ro
+      # custom frontend modules: one sub-folder per module (with manifest.json), see 6-daily-use.md
+      - ./modules:/usr/share/zabbix/modules:ro
+    # no published ports: browsers come in through envoy (443, 80, 10000)
+    networks:
+      podnet:
+        ipv4_address: 10.88.2.80
+    # NGINX access + error log -> otelcol. "docker logs z00web" still works (Docker keeps a local copy).
+    logging:
+      driver: fluentd
+      options:
+        fluentd-address: 127.0.0.1:24224
+        fluentd-async: 'true'                 # start and run even when otelcol is down
+        fluentd-sub-second-precision: 'true'
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------- Zabbix proxy (passive, APM collector)
+  # In Zabbix 8.0 the proxy, not the server, receives OTLP. It writes to the same ClickHouse database.
+  # It opens port 4317 only after after-run.py has registered it with APM data collection enabled.
+  z00proxy:
+    image: docker.io/zabbix/zabbix-proxy-sqlite3:${ZABBIX_VERSION:?set ZABBIX_VERSION in .env}-alpine
+    container_name: z00proxy
+    init: true
+    depends_on:
+      clickhouse: { condition: service_healthy }
+      z00pg: { condition: service_started }
+    environment:
+      ZBX_PROXYMODE: '1'                # passive: the server connects to the proxy
+      ZBX_HOSTNAME: 'otlp'              # Zabbix proxy name, same as in after-run.py
+      ZBX_SERVER_HOST: '10.88.2.100'    # passive mode: the only address allowed to connect
+      ZBX_STARTAPMCOLLECTOR: '1'
+      ZBX_TELEMETRYPROVIDER_0: '{"provider":"clickhouse","url":"http://10.88.2.4:8123","db":"zabbix"}'
+      ZBX_TELEMETRYPROVIDER_0_USERNAME: 'zabbix'
+      ZBX_TELEMETRYPROVIDER_0_PASSWORD: ${CH_PASSWORD}
+      # Only what this proxy needs is started.
+      # APM collector, Telemetry query items, HTTP agent items and simple checks (e.g. host 'Envoy', --envoy-host).
+      # Internal items of the health host use the built-in internal poller (not configurable). All else is off.
+      ZBX_STARTTRAPPERS: '2'            # passive: answers the server's config/data requests on 10051
+      ZBX_STARTTELEMETRYQUERYPOLLERS: '1'
+      ZBX_STARTHTTPAGENTPOLLERS: '1'
+      ZBX_STARTPOLLERS: '1'             # simple checks
+      ZBX_STARTPOLLERSUNREACHABLE: '1'  # required by Zabbix when regular pollers run
+      ZBX_STARTPREPROCESSORS: '1'
+      ZBX_STARTDBSYNCERS: '1'           # history syncer (default 4)
+      ZBX_STARTAGENTPOLLERS: '0'
+      ZBX_STARTSNMPPOLLERS: '0'
+      ZBX_STARTBROWSERPOLLERS: '0'
+      ZBX_STARTHTTPPOLLERS: '0'
+      ZBX_STARTODBCPOLLERS: '0'
+      ZBX_STARTPINGERS: '0'
+      ZBX_STARTDISCOVERERS: '0'
+      ZBX_STARTIPMIPOLLERS: '0'
+      ZBX_STARTJAVAPOLLERS: '0'
+      ZBX_STARTVMWARECOLLECTORS: '0'
+      ZBX_STARTSNMPTRAPPER: '0'
+      TZ: ${LAB_TIMEZONE:-UTC}
+    networks:
+      podnet:
+        ipv4_address: 10.88.2.101
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------- Envoy in front of the web NGINX
+  # The only entrance to the frontend, so every request is traced:
+  #   443         -> envoy (decrypts, traces, encrypts again) -> z00web:8443
+  #   80 and 10000 -> envoy                                   -> z00web:8080
+  # HTTPS to z00web is on purpose: only then does Zabbix mark its session cookie "secure" and send HSTS.
+  envoy:
+    image: docker.io/envoyproxy/envoy:v1.32.13
+    container_name: envoy
+    command: ['envoy', '-c', '/etc/envoy/envoy.yaml', '--log-level', 'warn']
+    depends_on:
+      z00web: { condition: service_started }
+    configs:
+      - source: envoy_config
+        target: /etc/envoy/envoy.yaml
+    volumes:
+      - ./ssl:/etc/ssl/zabbix:ro        # same ssl.crt + ssl.key as z00web; restart envoy after a renewal
+    ports:
+      - '443:10443'
+      - '80:10000'
+      - '10000:10000'                   # the admin port 9901 stays inside the Docker network
+    networks:
+      podnet:
+        ipv4_address: 10.88.2.81
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------- OpenTelemetry Collector
+  # Everything goes through the Zabbix proxy:
+  # PostgreSQL jsonlog (+ auto_explain plans) -> z00proxy:4317 -> ClickHouse zabbix.otel_logs
+  # Envoy traces, access logs, metrics        -> z00proxy:4317 -> ClickHouse zabbix.otel_*
+  # NGINX access + error log of z00web        -> z00proxy:4317 -> ClickHouse zabbix.otel_logs
+  otelcol:
+    image: docker.io/otel/opentelemetry-collector-contrib:0.167.0
+    container_name: otelcol
+    depends_on:
+      z00proxy: { condition: service_started }
+    network_mode: host            # reaches z00proxy on 10.88.2.101 and listens on 10.88.0.1 / 127.0.0.1
+    group_add: ['70']             # gid 70 = postgres in the alpine image: read the 0640 log files
+    mem_limit: 300m
+    environment:
+      HOST_NAME: ${OTEL_HOST_NAME:-zabbix-wsl}
+    volumes:
+      - '${HOME}/postgresql/18/log:/pglog:ro'
+      - '${HOME}/otelcol/storage:/var/lib/otelcol/storage'   # file offsets + persistent queue (uid 10001)
+    configs:
+      - source: otelcol_config
+        target: /etc/otelcol-contrib/config.yaml
+    restart: unless-stopped
+
+
+networks:
+  podnet:
+    name: DockerInternalNet       # create it first, see 2-install-docker.md
+    external: true
+
+
+configs:
+
+  # ---- ClickHouse: fewer SSD writes (system logs off, query_log kept 14 days, log level warning)
+  ch_low_disk_writes:
+    content: |
+      <clickhouse>
+          <trace_log remove="1"/>
+          <text_log remove="1"/>
+          <metric_log remove="1"/>
+          <asynchronous_metric_log remove="1"/>
+          <query_metric_log remove="1"/>
+          <processors_profile_log remove="1"/>
+          <part_log remove="1"/>
+          <background_schedule_pool_log remove="1"/>
+          <query_log>
+              <flush_interval_milliseconds>30000</flush_interval_milliseconds>
+              <ttl>event_date + INTERVAL 14 DAY DELETE</ttl>
+          </query_log>
+          <logger>
+              <level>warning</level>
+          </logger>
+      </clickhouse>
+
+  # ---- ClickHouse: IPv4 only (no "Listen [::] failed" warnings)
+  ch_docker_related_config:
+    content: |
+      <clickhouse>
+          <listen_host>0.0.0.0</listen_host>
+          <listen_try>1</listen_try>
+      </clickhouse>
+
+  # ---- ClickHouse: low idle CPU / fewer wake-ups
+  ch_idle_cpu:
+    content: |
+      <clickhouse>
+          <async_insert_threads>1</async_insert_threads>
+          <asynchronous_metrics_update_period_s>60</asynchronous_metrics_update_period_s>
+          <memory_worker_period_ms>1000</memory_worker_period_ms>
+          <logger>
+              <async>false</async>
+          </logger>
+      </clickhouse>
+
+  # ---- ClickHouse: lab memory cap (WSL2 default ~8 GB shared with PostgreSQL + Zabbix)
+  ch_low_memory:
+    content: |
+      <clickhouse>
+          <max_server_memory_usage_to_ram_ratio>0.25</max_server_memory_usage_to_ram_ratio>
+          <mark_cache_size>268435456</mark_cache_size>
+      </clickhouse>
+
+  # ---- ClickHouse: async-insert queue polls every 1 s instead of 10 ms (users.d)
+  ch_idle_cpu_users:
+    content: |
+      <clickhouse>
+          <profiles>
+              <default>
+                  <async_insert_poll_timeout_ms>1000</async_insert_poll_timeout_ms>
+              </default>
+          </profiles>
+      </clickhouse>
+
+  # ---- OTel Collector. "$$" = literal "$" (escapes Compose interpolation).
+  otelcol_config:
+    content: |
+      extensions:
+        file_storage:
+          directory: /var/lib/otelcol/storage
+
+      receivers:
+        file_log/postgres:
+          include: [ /pglog/*.json ]
+          start_at: end
+          storage: file_storage
+          include_file_name: true
+          operators:
+            - type: json_parser
+              timestamp:
+                parse_from: attributes.timestamp
+                layout_type: strptime
+                layout: '%Y-%m-%d %H:%M:%S.%L %Z'
+              severity:
+                parse_from: attributes.error_severity
+                mapping:
+                  debug: [DEBUG5, DEBUG4, DEBUG3, DEBUG2, DEBUG1]
+                  info:  [LOG, INFO, NOTICE]
+                  warn:  WARNING
+                  error: ERROR
+                  fatal: [FATAL, PANIC]
+            - type: move
+              from: attributes.message
+              to: body
+        otlp:                               # Envoy pushes traces and access logs
+          protocols:
+            grpc: { endpoint: '10.88.0.1:4317' }   # gateway of DockerInternalNet = this host, not the LAN
+        fluent_forward:                     # container log of z00web, sent by the Docker daemon
+          endpoint: 127.0.0.1:24224
+        prometheus:                         # Envoy metrics, scraped from its admin port
+          config:
+            scrape_configs:
+              - job_name: envoy-proxy       # becomes service.name, the Zabbix template filters on it
+                scrape_interval: 15s
+                metrics_path: /stats/prometheus
+                static_configs:
+                  - targets: ['10.88.2.81:9901']
+
+      processors:
+        memory_limiter: { check_interval: 1s, limit_mib: 200 }
+        resource:
+          attributes:
+            - { key: service.name,   value: postgresql, action: upsert }
+            - { key: db.system.name, value: postgresql, action: upsert }
+            - { key: host.name,      value: "$${env:HOST_NAME}", action: upsert }
+        batch: { timeout: 5s }
+        # Envoy sends no severity with access logs: derive it from the HTTP status
+        transform/severity:
+          log_statements:
+            - context: log
+              statements:
+                - set(severity_number, SEVERITY_NUMBER_INFO)
+                - set(severity_number, SEVERITY_NUMBER_WARN) where IsMatch(attributes["http.response.status_code"], "^4")
+                - set(severity_number, SEVERITY_NUMBER_ERROR) where IsMatch(attributes["http.response.status_code"], "^(5|0)")
+                - set(severity_text, "INFO") where severity_number == SEVERITY_NUMBER_INFO
+                - set(severity_text, "WARN") where severity_number == SEVERITY_NUMBER_WARN
+                - set(severity_text, "ERROR") where severity_number == SEVERITY_NUMBER_ERROR
+        # NGINX log lines -> attributes. Query strings and referrers are not stored: they carry CSRF tokens.
+        # Only the page name (action=...) is kept.
+        resource/nginx:
+          attributes:
+            - { key: service.name, value: nginx, action: upsert }
+            - { key: host.name,    value: z00web, action: upsert }
+        filter/nginx:                       # z00web also logs PHP-FPM and start-up messages: drop them
+          error_mode: ignore
+          logs:
+            log_record:
+              - 'not IsMatch(body, "^\\S+ - .* \\[[^\\]]+\\] \"") and not IsMatch(body, "^\\d{4}/\\d{2}/\\d{2} .* \\[(warn|error|crit|alert|emerg)\\]")'
+        transform/nginx:
+          error_mode: ignore
+          log_statements:
+            - context: log
+              statements:
+                - 'merge_maps(cache, ExtractPatterns(body, "^(?P<client>\\S+) - .* \\[[^\\]]+\\] \"(?P<method>\\S+) (?P<path>[^ ?\"]*)\\S* (?P<protocol>[^\"]+)\" (?P<status>\\d{3}) (?P<bytes>\\d+) \"[^\"]*\" \"(?P<agent>[^\"]*)\""), "upsert")'
+                - 'merge_maps(cache, ExtractPatterns(body, "^[^\"]*\"\\S+ [^ \"]*[?&]action=(?P<action>[A-Za-z0-9_.]+)"), "upsert")'
+                - 'merge_maps(cache, ExtractPatterns(body, "^\\d{4}/\\S+ \\S+ \\[(?P<level>[a-z]+)\\]"), "upsert")'
+                - set(attributes["client.address"], cache["client"]) where cache["client"] != nil
+                - set(attributes["http.request.method"], cache["method"]) where cache["method"] != nil
+                - set(attributes["url.path"], cache["path"]) where cache["path"] != nil
+                - set(attributes["network.protocol"], cache["protocol"]) where cache["protocol"] != nil
+                - set(attributes["http.response.status_code"], cache["status"]) where cache["status"] != nil
+                - set(attributes["http.response.body.size"], cache["bytes"]) where cache["bytes"] != nil
+                - set(attributes["user_agent.original"], cache["agent"]) where cache["agent"] != nil
+                - set(attributes["zabbix.action"], cache["action"]) where cache["action"] != nil
+                - 'replace_pattern(body, "\\?[^ \",]*", "")'
+                - 'replace_pattern(body, "referrer: .*", "")'
+                - set(body, Concat([cache["method"], cache["path"], cache["status"]], " ")) where cache["status"] != nil
+                - set(body, Concat([cache["method"], cache["path"], cache["action"], cache["status"]], " ")) where cache["status"] != nil and cache["action"] != nil
+                - set(severity_number, SEVERITY_NUMBER_INFO)
+                - set(severity_number, SEVERITY_NUMBER_WARN) where IsMatch(cache["status"], "^4") or cache["level"] == "warn"
+                - set(severity_number, SEVERITY_NUMBER_ERROR) where IsMatch(cache["status"], "^5") or IsMatch(cache["level"], "^(error|crit|alert|emerg)")
+                - set(severity_text, "INFO") where severity_number == SEVERITY_NUMBER_INFO
+                - set(severity_text, "WARN") where severity_number == SEVERITY_NUMBER_WARN
+                - set(severity_text, "ERROR") where severity_number == SEVERITY_NUMBER_ERROR
+        # Envoy puts the full URL in each span: drop the query string, it can carry session data
+        transform/strip_query:
+          trace_statements:
+            - context: span
+              statements:
+                - replace_pattern(attributes["http.url"], "\\?.*", "")
+
+      exporters:
+        otlp_grpc/zabbix:                 # APM collector of the Zabbix proxy: the only exporter
+          endpoint: 10.88.2.101:4317
+          tls: { insecure: true }
+          # persistent queue: PostgreSQL logs wait here while z00proxy is down or not yet registered
+          sending_queue: { enabled: true, storage: file_storage }
+          retry_on_failure: { enabled: true, max_elapsed_time: 0 }
+
+      service:
+        extensions: [file_storage]
+        telemetry: { logs: { level: warn }, metrics: { level: none } }   # no :8888 self-metrics listener
+        pipelines:
+          logs:
+            receivers: [file_log/postgres]
+            processors: [memory_limiter, resource]
+            exporters: [otlp_grpc/zabbix]
+          logs/envoy:
+            receivers: [otlp]
+            processors: [memory_limiter, transform/severity, batch]
+            exporters: [otlp_grpc/zabbix]
+          logs/nginx:
+            receivers: [fluent_forward]
+            processors: [memory_limiter, filter/nginx, transform/nginx, resource/nginx, batch]
+            exporters: [otlp_grpc/zabbix]
+          traces/envoy:
+            receivers: [otlp]
+            processors: [memory_limiter, transform/strip_query, batch]
+            exporters: [otlp_grpc/zabbix]
+          metrics/envoy:
+            receivers: [prometheus]
+            processors: [memory_limiter, batch]
+            exporters: [otlp_grpc/zabbix]
+
+  # ---- Envoy. The template "Envoy Proxy by OTLP" filters on these exact names:
+  #      service.name = envoy-proxy, log_name = envoy-access-log
+  envoy_config:
+    content: |
+      admin:
+        address:
+          socket_address: { address: 0.0.0.0, port_value: 9901 }
+
+      static_resources:
+        listeners:
+          - name: zabbix_listener
+            address:
+              socket_address: { address: 0.0.0.0, port_value: 10000 }
+            filter_chains:
+              - filters:
+                  - name: envoy.filters.network.http_connection_manager
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                      stat_prefix: zabbix_web
+                      use_remote_address: true      # append the real client to X-Forwarded-For
+                      internal_address_config: {}   # don't treat private IPs as trusted callers
+
+                      # --- TRACES ---------------------------------------------------
+                      tracing: &tracing
+                        random_sampling: { value: 100 }   # % of requests; lower it in production
+                        spawn_upstream_span: true         # separate span for the call to NGINX
+                        provider:
+                          name: envoy.tracers.opentelemetry
+                          typed_config:
+                            "@type": type.googleapis.com/envoy.config.trace.v3.OpenTelemetryConfig
+                            service_name: envoy-proxy
+                            grpc_service:
+                              envoy_grpc: { cluster_name: otelcol }
+                              timeout: 1s
+
+                      # --- ACCESS LOGS ----------------------------------------------
+                      access_log: &access_log
+                        - name: envoy.access_loggers.open_telemetry
+                          typed_config:
+                            "@type": type.googleapis.com/envoy.extensions.access_loggers.open_telemetry.v3.OpenTelemetryAccessLogConfig
+                            common_config:
+                              log_name: envoy-access-log
+                              transport_api_version: V3
+                              grpc_service:
+                                envoy_grpc: { cluster_name: otelcol }
+                            resource_attributes:
+                              values:
+                                - key: service.name
+                                  value: { string_value: envoy-proxy }
+                            formatters:
+                              - name: envoy.formatter.req_without_query
+                                typed_config:
+                                  "@type": type.googleapis.com/envoy.extensions.formatter.req_without_query.v3.ReqWithoutQuery
+                            body:
+                              # PATH without the query string: it can carry session data
+                              string_value: "%REQ(:METHOD)% %REQ_WITHOUT_QUERY(:PATH)% %RESPONSE_CODE% %RESPONSE_FLAGS% %DURATION%ms"
+                            attributes:
+                              values:
+                                - key: http.response.status_code
+                                  value: { string_value: "%RESPONSE_CODE%" }
+                                - key: client.address
+                                  value: { string_value: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%" }
+                                - key: duration_ms
+                                  value: { string_value: "%DURATION%" }
+
+                      route_config:
+                        name: local_route
+                        virtual_hosts:
+                          - name: zabbix
+                            domains: ["*"]
+                            routes:
+                              - match: { prefix: "/" }
+                                route:
+                                  cluster: zabbix_web
+                                  timeout: 300s     # some Zabbix pages and exports are slow
+                      http_filters:
+                        - name: envoy.filters.http.router
+                          typed_config:
+                            "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+
+          - name: zabbix_https_listener
+            address:
+              socket_address: { address: 0.0.0.0, port_value: 10443 }
+            filter_chains:
+              - transport_socket:
+                  name: envoy.transport_sockets.tls
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+                    common_tls_context:
+                      alpn_protocols: [h2, http/1.1]
+                      tls_params: { tls_minimum_protocol_version: TLSv1_2 }
+                      tls_certificates:
+                        - certificate_chain: { filename: /etc/ssl/zabbix/ssl.crt }
+                          private_key: { filename: /etc/ssl/zabbix/ssl.key }
+                filters:
+                  - name: envoy.filters.network.http_connection_manager
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                      stat_prefix: zabbix_web_https
+                      use_remote_address: true
+                      internal_address_config: {}
+                      tracing: *tracing
+                      access_log: *access_log
+                      route_config:
+                        name: https_route
+                        virtual_hosts:
+                          - name: zabbix
+                            domains: ["*"]
+                            routes:
+                              - match: { prefix: "/" }
+                                route:
+                                  cluster: zabbix_web_https
+                                  timeout: 300s
+                      http_filters:
+                        - name: envoy.filters.http.router
+                          typed_config:
+                            "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+
+        clusters:
+          - name: zabbix_web_https                  # for port 443
+            type: STATIC
+            connect_timeout: 2s
+            # the certificate is not verified: the traffic stays inside the Docker network
+            transport_socket:
+              name: envoy.transport_sockets.tls
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+            health_checks:
+              - timeout: 2s
+                interval: 5s
+                unhealthy_threshold: 2
+                healthy_threshold: 1
+                http_health_check: { path: /robots.txt }   # NGINX with TLS; not logged
+            load_assignment:
+              cluster_name: zabbix_web_https
+              endpoints:
+                - lb_endpoints:
+                    - endpoint:
+                        address:
+                          socket_address: { address: 10.88.2.80, port_value: 8443 }
+
+          - name: zabbix_web
+            type: STATIC
+            connect_timeout: 2s
+            health_checks:
+              - timeout: 2s
+                interval: 5s
+                unhealthy_threshold: 2
+                healthy_threshold: 1
+                http_health_check: { path: /ping }   # answered by PHP-FPM, on the health port below
+            load_assignment:
+              cluster_name: zabbix_web
+              endpoints:
+                - lb_endpoints:
+                    - endpoint:
+                        address:
+                          socket_address: { address: 10.88.2.80, port_value: 8080 }
+                        health_check_config: { port_value: 8081 }   # 8080 and 8443 answer /ping only to localhost
+
+          - name: otelcol
+            type: STATIC
+            connect_timeout: 2s
+            typed_extension_protocol_options:
+              envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+                "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+                explicit_http_config:
+                  http2_protocol_options: {}         # gRPC needs HTTP/2
+            load_assignment:
+              cluster_name: otelcol
+              endpoints:
+                - lb_endpoints:
+                    - endpoint:
+                        address:
+                          socket_address: { address: 10.88.0.1, port_value: 4317 }
